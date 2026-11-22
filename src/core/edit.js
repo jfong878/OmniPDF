@@ -15,6 +15,12 @@ const {
 const { sanitizeWinAnsi, parseColor } = require('./util');
 
 const LOAD_OPTS = { updateMetadata: false, throwOnInvalidObject: false };
+const ANNOTATION_FONTS = {
+  sans: StandardFonts.Helvetica,
+  bold: StandardFonts.HelveticaBold,
+  serif: StandardFonts.TimesRoman,
+  mono: StandardFonts.Courier,
+};
 
 function loadPdf(bytes) {
   return PDFDocument.load(bytes, LOAD_OPTS);
@@ -57,7 +63,7 @@ function fillForm(form, values, errors) {
 
 /* ------------------------------------------------------------ annotations */
 
-function drawAnnotation(page, font, ann) {
+function drawAnnotation(page, fonts, ann) {
   const rect = ann.rect || { x: 0, y: 0, w: 0, h: 0 };
   const colour = toRgb(ann.color || '#ffd400');
   const opacity = typeof ann.opacity === 'number' ? ann.opacity : 0.35;
@@ -119,7 +125,7 @@ function drawAnnotation(page, font, ann) {
       height: boxH,
       color: rgb(1, 1, 1),
       colorOpacity: 0.92,
-      borderColor: colour,
+      borderColor: rgb(0.72, 0.75, 0.8),
       borderWidth: 0.75,
       borderOpacity: 0.9,
     });
@@ -127,8 +133,8 @@ function drawAnnotation(page, font, ann) {
       x: rect.x + 4,
       y: rect.y + boxH - size - 3,
       size,
-      font,
-      color: rgb(0.05, 0.05, 0.05),
+      font: fonts[ann.font] || fonts.sans,
+      color: toRgb(ann.textColor || '#101319'),
       lineHeight: size * 1.3,
       maxWidth: Math.max(rect.w - 8, 24),
     });
@@ -178,13 +184,19 @@ async function saveWithEdits(bytes, payload = {}) {
   }
 
   const annotations = Array.isArray(payload.annotations) ? payload.annotations : [];
+  const textFonts = {};
   if (annotations.length) {
+    for (const ann of annotations) {
+      if (ann.type !== 'text') continue;
+      const key = Object.prototype.hasOwnProperty.call(ANNOTATION_FONTS, ann.font) ? ann.font : 'sans';
+      if (!textFonts[key]) textFonts[key] = await doc.embedFont(ANNOTATION_FONTS[key]);
+    }
     const pageCount = doc.getPageCount();
     for (const ann of annotations) {
       const idx = Number(ann.page);
       if (!Number.isInteger(idx) || idx < 0 || idx >= pageCount) continue;
       try {
-        drawAnnotation(doc.getPage(idx), font, ann);
+        drawAnnotation(doc.getPage(idx), textFonts, ann);
       } catch (err) {
         errors.push(`annotation: ${err.message}`);
       }

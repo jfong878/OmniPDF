@@ -16,12 +16,13 @@ const MAX_PRINT_PIXELS = 12_000_000;
 const PRINT_DPI = 150;
 const EAGER_RENDER_LIMIT = 4;
 const HISTORY_LIMIT = 40;
-const BUILD_TAG = 'build-11';
+const BUILD_TAG = 'build-12';
 
 const IDS = [
   'btn-open', 'btn-save', 'btn-saveas', 'btn-print', 'btn-undo', 'btn-redo', 'btn-prev', 'btn-next',
   'page-input', 'page-total',
   'btn-zoom-out', 'btn-zoom-in', 'btn-fit', 'btn-fit-page', 'btn-actual', 'zoom-label',
+  'btn-fullscreen',
   'pages', 'viewer', 'thumbs', 'search', 'search-count', 'btn-find-prev', 'btn-find-next',
   'status-file', 'status-msg', 'btn-rotate', 'btn-delete-page', 'btn-extract',
   'btn-ocr', 'btn-sign', 'dlg-sign', 'sign-name', 'sign-reason', 'sign-location',
@@ -34,6 +35,8 @@ const IDS = [
   'update-banner', 'update-text', 'update-action', 'update-dismiss', 'btn-update',
   'dlg-update', 'update-confirm-text', 'recent-files', 'recent-list', 'recent-clear',
   'print-root',
+  'draw-options', 'ink-colors', 'ink-widths', 'ink-preview', 'ink-color-custom',
+  'text-options', 'text-colors', 'text-fonts', 'text-sizes', 'text-preview', 'text-color-custom',
 ];
 
 const el = {};
@@ -47,6 +50,37 @@ for (const id of IDS) el[id] = document.getElementById(id);
 let tabs = [];
 let state = null; // active tab, or null when no document is open
 let tool = 'select';
+
+const INK_COLORS = [
+  { value: '#111827', name: 'Black' },
+  { value: '#e0453e', name: 'Red' },
+  { value: '#f59e0b', name: 'Orange' },
+  { value: '#10b981', name: 'Green' },
+  { value: '#3b82f6', name: 'Blue' },
+  { value: '#8b5cf6', name: 'Purple' },
+  { value: '#ec4899', name: 'Pink' },
+];
+const INK_WIDTHS = [
+  { value: 1.5, name: 'Fine' },
+  { value: 2.5, name: 'Medium' },
+  { value: 4, name: 'Bold' },
+  { value: 7, name: 'Heavy' },
+];
+const INK_COLOR_KEY = 'omnipdf.ink.color';
+const INK_WIDTH_KEY = 'omnipdf.ink.width';
+const ink = { color: '#e0453e', width: 2.5, open: false };
+// Preview fonts stay metric-compatible with the PDF fonts used in
+// src/core/edit.js so notes keep the same size and width after saving.
+const TEXT_FONTS = {
+  sans: { label: 'Sans', css: 'Arial, Helvetica, sans-serif', weight: 400 },
+  bold: { label: 'Bold', css: 'Arial, Helvetica, sans-serif', weight: 700 },
+  serif: { label: 'Serif', css: '"Times New Roman", Times, serif', weight: 400 },
+  mono: { label: 'Mono', css: '"Courier New", Courier, monospace', weight: 400 },
+};
+const TEXT_COLOR_KEY = 'omnipdf.text.color';
+const TEXT_FONT_KEY = 'omnipdf.text.font';
+const TEXT_SIZE_KEY = 'omnipdf.text.size';
+const textStyle = { color: '#111827', font: 'sans', size: 12, open: false };
 let tabSeq = 0;
 let allowUnload = false;
 let scaleRenderTimer = null;
@@ -78,6 +112,7 @@ function createTab() {
     originalCount: 0,
     rotations: {},
     annotations: [],
+    selected: null,
     formValues: {},
     pageEls: new Map(),
     thumbEls: new Map(),
@@ -99,6 +134,9 @@ function createTab() {
     drag: null,
     io: null,
     scrollTop: 0,
+    positionTimer: null,
+    trackPosition: false,
+    pendingPosition: null,
     closed: false,
     ui: null,
   };
@@ -341,6 +379,7 @@ function activateTab(tab) {
   const prev = state;
   cancelWheelZoom();
   if (prev) {
+    flushReadingPosition(prev);
     prev.scrollTop = el.viewer.scrollTop;
     if (prev.io) {
       prev.io.disconnect();
@@ -368,10 +407,17 @@ function activateTab(tab) {
 
   if (tab.pdf) {
     return buildPages(tab)
-      .then(() => {
+      .then(async () => {
         if (state !== tab) return;
-        el.viewer.scrollTop = tab.scrollTop || 0;
-        updateCurrentPage(tab);
+        // A load that finished in the background skipped the viewer build, so
+        // its saved place is still pending; apply it now, once.
+        if (!applyPendingPosition(tab)) {
+          el.viewer.scrollTop = tab.scrollTop || 0;
+          updateCurrentPage(tab);
+        }
+        revealThumb(tab);
+        await fitActivePageToFullscreen(tab);
+        tab.trackPosition = Boolean(tab.filePath);
         const count = tab.pageOrder.length;
         setMsg(`${count} page${count === 1 ? '' : 's'}`);
       })
@@ -400,6 +446,7 @@ async function closeTab(tab) {
   if (pos < 0) return;
   const wasActive = target === state;
 
+  flushReadingPosition(target);
   target.closed = true;
   if (target.signPlacement) clearSignPlacement(target);
   tabs.splice(pos, 1);
@@ -500,7 +547,13 @@ function availablePageWidth() {
 
 async function openBytes(s, bytes, name, filePath, options = {}) {
   if (!s || s.closed) return;
-  const { history = 'reset', dirty = false, build = true } = options;
+  const { history = 'reset', dirty = false, build = true, position = null } = options;
+  if (position) {
+    // Defer the restore until this tab owns the viewer again. Switching tabs
+    // mid-load skips the build here, so the place must travel with the tab.
+    s.pendingPosition = position;
+    s.trackPosition = false;
+  }
   setMsgFor(s, 'Loading…');
 
   const doc = await pdfjsLib.getDocument(pdfLoadOptions(bytes)).promise;
@@ -552,6 +605,7 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
   s.originalCount = doc.numPages;
   s.rotations = {};
   s.annotations = [];
+  s.selected = null;
   s.formValues = {};
   s.searchHits = [];
   s.searchActive = 0;
@@ -576,10 +630,15 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
     if (build) {
       await buildPages(s);
       if (s === state) {
+        applyPendingPosition(s);
+        await fitActivePageToFullscreen(s);
         setMsg(`${doc.numPages} page${doc.numPages === 1 ? '' : 's'}`);
       }
     }
   }
+  // Position tracking belongs to the loaded document, not to whichever tab is
+  // active right now. A background load is tracked once it is shown again.
+  s.trackPosition = Boolean(s.filePath);
   setDirty(s, dirty);
   updateTitle();
   if (history === 'reset') resetHistory(s);
@@ -612,6 +671,7 @@ async function restoreHistory(s, targetIndex) {
     s.originalCount = snap.originalCount;
     s.rotations = { ...snap.rotations };
     s.annotations = structuredClone(snap.annotations);
+    s.selected = null;
     s.formValues = { ...snap.formValues };
     s.nextId = snap.nextId;
     s.current = clamp(Number(snap.current) || 0, 0, Math.max(0, s.pageOrder.length - 1));
@@ -701,6 +761,7 @@ async function buildPages(s) {
 
     const overlay = div.querySelector('.anno-layer');
     overlay.addEventListener('pointerdown', (ev) => onOverlayDown(s, ev, idx));
+    div.addEventListener('pointerdown', (ev) => onPagePointerDown(s, ev, idx), true);
 
     el.pages.appendChild(div);
     s.pageEls.set(idx, {
@@ -717,6 +778,11 @@ async function buildPages(s) {
     const thumb = document.createElement('div');
     thumb.className = 'thumb';
     thumb.innerHTML = `<canvas></canvas><span class="thumb-label">${pos + 1}</span>`;
+    // Reserve the page's real aspect ratio before its bitmap exists. Otherwise
+    // every thumbnail starts at the canvas default ratio and grows when it
+    // renders, reflowing the strip and pushing the active page out of view.
+    thumb.querySelector('canvas').style.aspectRatio =
+      `${Math.max(1, vp.width)} / ${Math.max(1, vp.height)}`;
     thumb.addEventListener('click', () => scrollToPage(s, pos));
     el.thumbs.appendChild(thumb);
     s.thumbEls.set(idx, thumb);
@@ -740,7 +806,13 @@ async function buildPages(s) {
 }
 
 async function renderThumbs(s) {
-  for (const idx of s.pageOrder) {
+  // Render the page the reader is on first, so the navigator shows the right
+  // thumbnail immediately even when a long document's strip is still filling.
+  const activeIdx = s.pageOrder[s.current];
+  const order = activeIdx == null
+    ? s.pageOrder.slice()
+    : [activeIdx, ...s.pageOrder.filter((idx) => idx !== activeIdx)];
+  for (const idx of order) {
     if (s !== state || s.closed) return;
     const thumb = s.thumbEls.get(idx);
     if (!thumb || thumb.dataset.done === '1') continue;
@@ -755,10 +827,12 @@ async function renderThumbs(s) {
       canvas.height = Math.max(1, Math.floor(vp.height));
       await page.render({ canvasContext: canvas.getContext('2d'), canvas, viewport: vp }).promise;
       thumb.dataset.done = '1';
+      if (s === state && idx === activeIdx) revealThumb(s);
     } catch {
       /* non-fatal */
     }
   }
+  if (s === state) revealThumb(s);
 }
 
 /* ----------------------------------------------------------------- render */
@@ -1169,6 +1243,46 @@ async function layoutPage(s, idx) {
   renderSignPlacement(s, idx);
 }
 
+function drawInkStroke(ctx, vp, ann) {
+  const pts = ann.points || [];
+  if (!pts.length) return;
+  const color = ann.color || '#e0453e';
+  // ann.width is in PDF points; vp.scale converts to the CSS pixels the
+  // overlay is painted in, so a bold line stays equally bold at every zoom.
+  const width = Math.max(0.5, Number(ann.width) || 2) * (vp.scale || 1);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const first = toViewport(vp, pts[0][0], pts[0][1]);
+  if (pts.length === 1) {
+    ctx.beginPath();
+    ctx.arc(first[0], first[1], width / 2, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(first[0], first[1]);
+  if (pts.length === 2) {
+    const last = toViewport(vp, pts[1][0], pts[1][1]);
+    ctx.lineTo(last[0], last[1]);
+  } else {
+    // Quadratic midpoint smoothing removes the polygonal look of raw pointer
+    // samples without moving the stroke away from the cursor.
+    for (let i = 1; i < pts.length - 1; i += 1) {
+      const p = toViewport(vp, pts[i][0], pts[i][1]);
+      const n = toViewport(vp, pts[i + 1][0], pts[i + 1][1]);
+      ctx.quadraticCurveTo(p[0], p[1], (p[0] + n[0]) / 2, (p[1] + n[1]) / 2);
+    }
+    const last = toViewport(vp, pts[pts.length - 1][0], pts[pts.length - 1][1]);
+    ctx.lineTo(last[0], last[1]);
+  }
+  ctx.stroke();
+}
+
 function paintAnnotations(s, idx) {
   const entry = s.pageEls.get(idx);
   if (!entry) return;
@@ -1187,19 +1301,7 @@ function paintAnnotations(s, idx) {
 
   for (const ann of items) {
     if (ann.type === 'ink') {
-      const pts = ann.points || [];
-      if (pts.length < 2) continue;
-      ctx.strokeStyle = ann.color || '#e0453e';
-      ctx.lineWidth = ann.width || 2;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.beginPath();
-      for (let i = 0; i < pts.length; i += 1) {
-        const p = toViewport(vp, pts[i][0], pts[i][1]);
-        if (i === 0) ctx.moveTo(p[0], p[1]);
-        else ctx.lineTo(p[0], p[1]);
-      }
-      ctx.stroke();
+      drawInkStroke(ctx, vp, ann);
       continue;
     }
 
@@ -1212,16 +1314,29 @@ function paintAnnotations(s, idx) {
       ctx.lineWidth = ann.width || 1.5;
       ctx.strokeRect(r.x, r.y, r.w, r.h);
     } else if (ann.type === 'text') {
+      const font = TEXT_FONTS[ann.font] || TEXT_FONTS.sans;
+      // Annotation text is stored in PDF points; this canvas is in CSS pixels,
+      // so scale the font with the page zoom to match the saved PDF.
+      const size = (ann.fontSize || 12) * vp.scale;
       ctx.fillStyle = 'rgba(255,255,255,0.94)';
       ctx.fillRect(r.x, r.y, r.w, r.h);
-      ctx.strokeStyle = ann.color || '#ffd400';
+      ctx.strokeStyle = 'rgba(120,128,140,0.6)';
       ctx.lineWidth = 1;
       ctx.strokeRect(r.x, r.y, r.w, r.h);
-      ctx.fillStyle = '#101319';
-      ctx.font = `${ann.fontSize || 12}px sans-serif`;
-      ctx.fillText(ann.text || '', r.x + 4, r.y + (ann.fontSize || 12) + 2);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(r.x + 1, r.y + 1, Math.max(1, r.w - 2), Math.max(1, r.h - 2));
+      ctx.clip();
+      ctx.fillStyle = ann.textColor || '#101319';
+      ctx.font = `${font.weight} ${size}px ${font.css}`;
+      ctx.fillText(ann.text || '', r.x + 4, r.y + size + 2);
+      ctx.restore();
     }
   }
+
+  const selected =
+    s.selected != null ? s.annotations.find((a) => a.id === s.selected && a.page === idx) : null;
+  if (selected && tool === 'select' && !s.signMode) paintSelection(ctx, vp, selected);
 }
 
 function paintSearch(s, idx) {
@@ -1268,6 +1383,232 @@ function pointerToUser(s, ev, idx) {
   return { px, py, ux, uy, vp: entry.vp };
 }
 
+function pointSegmentDistance(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (!lenSq) return Math.hypot(px - ax, py - ay);
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function hitInk(ann, vp, px, py, pad = 0) {
+  const pts = ann.points || [];
+  if (!pts.length) return false;
+  const radius = Math.max(6, ((Number(ann.width) || 2) * (vp.scale || 1)) / 2 + 4 + pad);
+  if (pts.length === 1) {
+    const p = toViewport(vp, pts[0][0], pts[0][1]);
+    return Math.hypot(px - p[0], py - p[1]) <= radius;
+  }
+  for (let i = 1; i < pts.length; i += 1) {
+    const a = toViewport(vp, pts[i - 1][0], pts[i - 1][1]);
+    const b = toViewport(vp, pts[i][0], pts[i][1]);
+    if (pointSegmentDistance(px, py, a[0], a[1], b[0], b[1]) <= radius) return true;
+  }
+  return false;
+}
+
+function annotationBounds(ann) {
+  if (ann.type === 'ink') {
+    const pts = ann.points || [];
+    if (!pts.length) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [x, y] of pts) {
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+    const pad = Math.max(0.5, (Number(ann.width) || 2) / 2);
+    return { x: minX - pad, y: minY - pad, w: maxX - minX + pad * 2, h: maxY - minY + pad * 2 };
+  }
+  return ann.rect ? { ...ann.rect } : null;
+}
+
+function selectionHandles(ann, vp) {
+  const bounds = annotationBounds(ann);
+  if (!bounds) return [];
+  const r = viewportRect(vp, bounds);
+  return [
+    { mode: 'nw', x: r.x, y: r.y },
+    { mode: 'ne', x: r.x + r.w, y: r.y },
+    { mode: 'sw', x: r.x, y: r.y + r.h },
+    { mode: 'se', x: r.x + r.w, y: r.y + r.h },
+  ];
+}
+
+function handleAt(ann, vp, px, py) {
+  for (const handle of selectionHandles(ann, vp)) {
+    if (Math.hypot(px - handle.x, py - handle.y) <= 10) return handle.mode;
+  }
+  return null;
+}
+
+function hitAnnotationAt(s, idx, px, py) {
+  const entry = s.pageEls.get(idx);
+  if (!entry || !entry.vp) return null;
+  const vp = entry.vp;
+  const candidates = s.annotations.filter((a) => a.page === idx);
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const ann = candidates[i];
+    if (ann.type === 'ink') {
+      if (hitInk(ann, vp, px, py)) return ann;
+      continue;
+    }
+    if (!ann.rect) continue;
+    const r = viewportRect(vp, ann.rect);
+    if (px >= r.x - 2 && px <= r.x + r.w + 2 && py >= r.y - 2 && py <= r.y + r.h + 2) return ann;
+  }
+  return null;
+}
+
+function moveAnnotation(ann, startAnn, dx, dy) {
+  if (ann.type === 'ink') {
+    ann.points = (startAnn.points || []).map(([x, y]) => [x + dx, y + dy]);
+    return;
+  }
+  if (!startAnn.rect) return;
+  ann.rect = {
+    x: startAnn.rect.x + dx,
+    y: startAnn.rect.y + dy,
+    w: startAnn.rect.w,
+    h: startAnn.rect.h,
+  };
+}
+
+function resizeAnnotation(s, ann, startAnn, mode, ux, uy) {
+  const entry = s.pageEls.get(ann.page);
+  const startBounds = annotationBounds(startAnn);
+  if (!entry || !entry.vp || !startBounds) return;
+  const vp = entry.vp;
+  const startRect = viewportRect(vp, startBounds);
+  const [px, py] = toViewport(vp, ux, uy);
+  const min = 12;
+  let x1 = startRect.x;
+  let y1 = startRect.y;
+  let x2 = startRect.x + startRect.w;
+  let y2 = startRect.y + startRect.h;
+  if (mode.includes('w')) x1 = Math.min(px, x2 - min);
+  if (mode.includes('e')) x2 = Math.max(px, x1 + min);
+  if (mode.includes('n')) y1 = Math.min(py, y2 - min);
+  if (mode.includes('s')) y2 = Math.max(py, y1 + min);
+  const width = x2 - x1;
+  const height = y2 - y1;
+
+  if (ann.type === 'ink') {
+    const sx = width / Math.max(1, startRect.w);
+    const sy = height / Math.max(1, startRect.h);
+    ann.points = (startAnn.points || []).map(([x, y]) => {
+      const p = toViewport(vp, x, y);
+      return toUser(vp, x1 + (p[0] - startRect.x) * sx, y1 + (p[1] - startRect.y) * sy);
+    });
+    return;
+  }
+
+  const [ux1, uy1] = toUser(vp, x1, y1);
+  const [ux2, uy2] = toUser(vp, x2, y2);
+  ann.rect = {
+    x: Math.min(ux1, ux2),
+    y: Math.min(uy1, uy2),
+    w: Math.abs(ux2 - ux1),
+    h: Math.abs(uy2 - uy1),
+  };
+  if (ann.type === 'text') {
+    ann.fontSize = clamp((Number(startAnn.fontSize) || 12) * (height / Math.max(1, startRect.h)), 6, 120);
+  }
+}
+
+function beginAnnotationDrag(s, idx, ev, ann, mode) {
+  const entry = s.pageEls.get(idx);
+  const start = pointerToUser(s, ev, idx);
+  if (!entry || !start) return;
+  const startAnn = structuredClone(ann);
+  let changed = false;
+  try {
+    entry.div.setPointerCapture(ev.pointerId);
+  } catch {
+    /* synthetic events have no capturable pointer */
+  }
+
+  const move = (e) => {
+    const p = pointerToUser(s, e, idx);
+    if (!p) return;
+    if (mode === 'move') moveAnnotation(ann, startAnn, p.ux - start.ux, p.uy - start.uy);
+    else resizeAnnotation(s, ann, startAnn, mode, p.ux, p.uy);
+    changed = true;
+    paintAnnotations(s, idx);
+  };
+  const up = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    try {
+      entry.div.releasePointerCapture(ev.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (!changed) return;
+    setDirty(s, true);
+    pushHistory(s, { label: mode === 'move' ? 'Move annotation' : 'Resize annotation' });
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up, { once: true });
+}
+
+function onPagePointerDown(s, ev, idx) {
+  if (!hasDoc(s) || s !== state || tool !== 'select' || s.signMode || ev.button !== 0) return;
+  if (ev.target.closest && ev.target.closest('.form-widget')) return;
+  const entry = s.pageEls.get(idx);
+  if (!entry || !entry.vp) return;
+  const [px, py] = localPoint(ev, entry.div);
+
+  const selected = s.annotations.find((a) => a.id === s.selected && a.page === idx);
+  if (selected) {
+    const mode = handleAt(selected, entry.vp, px, py);
+    if (mode) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      beginAnnotationDrag(s, idx, ev, selected, mode);
+      return;
+    }
+  }
+
+  const hit = hitAnnotationAt(s, idx, px, py);
+  if (!hit) {
+    if (s.selected != null) {
+      s.selected = null;
+      paintAnnotations(s, idx);
+    }
+    return;
+  }
+  s.selected = hit.id;
+  paintAnnotations(s, idx);
+  beginAnnotationDrag(s, idx, ev, hit, 'move');
+  ev.preventDefault();
+  ev.stopPropagation();
+}
+
+function paintSelection(ctx, vp, ann) {
+  const bounds = annotationBounds(ann);
+  if (!bounds) return;
+  const r = viewportRect(vp, bounds);
+  ctx.save();
+  ctx.strokeStyle = '#4d8dff';
+  ctx.lineWidth = 1.4;
+  ctx.setLineDash([5, 4]);
+  ctx.strokeRect(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+  ctx.setLineDash([]);
+  for (const handle of selectionHandles(ann, vp)) {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(handle.x - 4, handle.y - 4, 8, 8);
+    ctx.strokeStyle = '#4d8dff';
+    ctx.strokeRect(handle.x - 4, handle.y - 4, 8, 8);
+  }
+  ctx.restore();
+}
+
 function onOverlayDown(s, ev, idx) {
   if (!hasDoc(s) || s !== state || ev.button !== 0) return;
   const point = pointerToUser(s, ev, idx);
@@ -1280,18 +1621,30 @@ function onOverlayDown(s, ev, idx) {
   if (tool === 'select') return;
 
   ev.preventDefault();
-  ev.target.setPointerCapture(ev.pointerId);
+  try {
+    ev.target.setPointerCapture(ev.pointerId);
+  } catch {
+    /* synthetic events and already-released pointers have nothing to capture */
+  }
 
   if (tool === 'erase') {
     eraseAt(s, idx, point.px, point.py);
     return;
   }
 
+  if (tool === 'text') showTextOptions(false);
   if (tool === 'ink') {
+    showDrawOptions(false);
     s.drag = {
       page: idx,
       points: [[point.ux, point.uy]],
-      preview: { page: idx, type: 'ink', color: '#e0453e', width: 2, points: [[point.ux, point.uy]] },
+      preview: {
+        page: idx,
+        type: 'ink',
+        color: ink.color,
+        width: ink.width,
+        points: [[point.ux, point.uy]],
+      },
     };
   } else {
     s.drag = {
@@ -1324,7 +1677,17 @@ function onOverlayMove(s, ev, idx) {
   if (!point) return;
 
   if (s.drag.preview.type === 'ink') {
-    s.drag.preview.points.push([point.ux, point.uy]);
+    const coalesced = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : [];
+    const samples = coalesced.length ? coalesced : [ev];
+    const points = s.drag.preview.points;
+    for (const sample of samples) {
+      const p = pointerToUser(s, sample, idx);
+      if (!p) continue;
+      const last = points[points.length - 1];
+      if (!last || Math.hypot(p.ux - last[0], p.uy - last[1]) >= 0.35) {
+        points.push([p.ux, p.uy]);
+      }
+    }
   } else {
     const [sx, sy] = s.drag.start;
     s.drag.preview.rect = {
@@ -1343,7 +1706,17 @@ async function onOverlayUp(s, ev, idx) {
   if (!drag) return;
 
   if (drag.preview.type === 'ink') {
-    if (drag.preview.points.length > 2) {
+    // The final pointerup position is often the clean end of a quick stroke;
+    // pointermove may not have delivered it yet.
+    const p = pointerToUser(s, ev, idx);
+    if (p) {
+      const points = drag.preview.points;
+      const last = points[points.length - 1];
+      if (!last || Math.hypot(p.ux - last[0], p.uy - last[1]) >= 0.35) {
+        points.push([p.ux, p.uy]);
+      }
+    }
+    if (drag.preview.points.length >= 2) {
       addAnnotation(s, { ...drag.preview, id: s.nextId++, page: idx });
     }
     paintAnnotations(s, idx);
@@ -1364,10 +1737,11 @@ async function onOverlayUp(s, ev, idx) {
         id: s.nextId++,
         page: idx,
         type: 'text',
-        color: '#ffd400',
+        textColor: textStyle.color,
+        font: textStyle.font,
         rect,
         text,
-        fontSize: 12,
+        fontSize: textStyle.size,
       });
     }
   } else {
@@ -1398,11 +1772,7 @@ function eraseAt(s, idx, px, py) {
   for (let i = candidates.length - 1; i >= 0; i -= 1) {
     const ann = candidates[i];
     if (ann.type === 'ink') {
-      const hit = (ann.points || []).some(([x, y]) => {
-        const p = toViewport(vp, x, y);
-        return Math.hypot(p[0] - px, p[1] - py) < 9;
-      });
-      if (hit) {
+      if (hitInk(ann, vp, px, py, 1)) {
         removeAnnotation(s, ann.id);
         return;
       }
@@ -1419,6 +1789,7 @@ function eraseAt(s, idx, px, py) {
 
 function removeAnnotation(s, id) {
   s.annotations = s.annotations.filter((a) => a.id !== id);
+  if (s.selected === id) s.selected = null;
   setDirty(s, true);
   pushHistory(s, { label: 'Erase annotation' });
   for (const idx of s.pageOrder) paintAnnotations(s, idx);
@@ -2256,6 +2627,68 @@ function gotoHit(s, i) {
 
 /* ------------------------------------------------------------- navigation */
 
+// Reading position: the page index plus how far into that page the viewer is.
+// The fraction survives zoom and window-size changes, unlike a scroll offset.
+function readingPosition(s) {
+  if (!s || !hasDoc(s) || s.closed) return null;
+  const page = clamp(Math.floor(Number(s.current) || 0), 0, Math.max(0, s.pageOrder.length - 1));
+  // Inactive tabs have no page DOM; their page number is enough.
+  if (s !== state) return { page, offset: 0 };
+  const pageEl = el.pages.children[page];
+  if (!pageEl) return { page, offset: 0 };
+  const viewerTop = el.viewer.getBoundingClientRect().top;
+  const box = pageEl.getBoundingClientRect();
+  return {
+    page,
+    offset: Math.round(clamp((viewerTop - box.top) / Math.max(1, box.height), 0, 1) * 1000) / 1000,
+  };
+}
+
+function flushReadingPosition(s) {
+  if (!s || !s.trackPosition || !s.filePath || s.pendingPosition) return;
+  // Pick up a scroll that has not reached the debounced page tracker yet.
+  if (s === state) updateCurrentPage(s);
+  const position = readingPosition(s);
+  if (!position) return;
+  window.clearTimeout(s.positionTimer);
+  s.positionTimer = null;
+  window.omnipdf
+    .savePosition({ path: s.filePath, page: position.page, offset: position.offset })
+    .catch(() => {});
+}
+
+function queueReadingPosition(s) {
+  if (!s || !s.trackPosition || !s.filePath || s.pendingPosition) return;
+  window.clearTimeout(s.positionTimer);
+  s.positionTimer = window.setTimeout(() => {
+    s.positionTimer = null;
+    flushReadingPosition(s);
+  }, 500);
+}
+
+function restoreReadingPosition(s, position) {
+  if (!s || s !== state || !hasDoc(s) || !position) return;
+  const page = clamp(Math.floor(Number(position.page) || 0), 0, Math.max(0, s.pageOrder.length - 1));
+  const fraction = clamp(Number(position.offset) || 0, 0, 1);
+  scrollToPage(s, page);
+  const pageEl = el.pages.children[page];
+  if (pageEl) {
+    const viewerTop = el.viewer.getBoundingClientRect().top;
+    const box = pageEl.getBoundingClientRect();
+    el.viewer.scrollTop += box.top - viewerTop + box.height * fraction;
+  }
+  updateCurrentPage(s);
+  revealThumb(s);
+}
+
+function applyPendingPosition(s) {
+  if (!s || s !== state || !hasDoc(s) || !s.pendingPosition) return false;
+  const position = s.pendingPosition;
+  s.pendingPosition = null;
+  restoreReadingPosition(s, position);
+  return true;
+}
+
 function scrollToPage(s, pos) {
   if (s !== state || !hasDoc(s)) return;
   const safe = clamp(Number(pos) || 0, 0, Math.max(0, s.pageOrder.length - 1));
@@ -2266,6 +2699,17 @@ function scrollToPage(s, pos) {
   }
   const target = el.pages.children[safe];
   if (target) target.scrollIntoView({ block: 'start', behavior: 'auto' });
+  revealThumb(s);
+  queueReadingPosition(s);
+}
+
+// Keep the left page navigator on the page being read: restoring a saved
+// position can land far down a long document while the thumbnail strip is
+// still scrolled to the top.
+function revealThumb(s) {
+  if (!s || s !== state || !hasDoc(s)) return;
+  const thumb = s.thumbEls.get(s.pageOrder[s.current]);
+  if (thumb) thumb.scrollIntoView({ block: 'center' });
 }
 
 function focusPageInput() {
@@ -2674,17 +3118,336 @@ async function actualSize(s) {
   await setScale(s, 1);
 }
 
+// Fullscreen reading mode keeps the active page fitted when the tab or
+// document changes. Callers restore the reading position first, so the zoom
+// change preserves that anchor instead of jumping back to the top.
+async function fitActivePageToFullscreen(s = state) {
+  if (!document.body.classList.contains('is-fullscreen')) return;
+  if (!s || s !== state || !hasDoc(s)) return;
+  await fitPage(s);
+}
+
 /* --------------------------------------------------------------- commands */
 
-function setTool(next) {
+function inkColorName(value) {
+  const hit = INK_COLORS.find((c) => c.value.toLowerCase() === String(value).toLowerCase());
+  return hit ? hit.name : 'Custom';
+}
+
+function inkWidthName(value) {
+  const hit = INK_WIDTHS.find((w) => Math.abs(w.value - value) < 0.01);
+  return hit ? hit.name : `${value} pt`;
+}
+
+function loadInkSettings() {
+  try {
+    const color = localStorage.getItem(INK_COLOR_KEY);
+    if (/^#[0-9a-f]{6}$/i.test(color || '')) ink.color = color.toLowerCase();
+    const width = Number(localStorage.getItem(INK_WIDTH_KEY));
+    if (Number.isFinite(width) && width >= 0.75 && width <= 12) ink.width = width;
+  } catch {
+    /* preferences are optional */
+  }
+}
+
+function saveInkSettings() {
+  try {
+    localStorage.setItem(INK_COLOR_KEY, ink.color);
+    localStorage.setItem(INK_WIDTH_KEY, String(ink.width));
+  } catch {
+    /* ignore */
+  }
+}
+
+function paintInkPreview() {
+  const canvas = el['ink-preview'];
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = 290;
+  const h = 36;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = ink.color;
+  ctx.lineWidth = Math.max(1, ink.width * 1.7);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(12, h * 0.68);
+  ctx.bezierCurveTo(w * 0.24, h * 0.02, w * 0.36, h * 1.02, w * 0.5, h * 0.5);
+  ctx.bezierCurveTo(w * 0.64, h * 0.02, w * 0.78, h * 0.9, w - 12, h * 0.32);
+  ctx.stroke();
+}
+
+function syncInkControls() {
+  const drawButton = document.querySelector('#tool-group [data-tool="ink"]');
+  if (drawButton) drawButton.style.setProperty('--ink-color', ink.color);
+  if (el['draw-options']) el['draw-options'].style.setProperty('--ink-color', ink.color);
+
+  const colorRoot = el['ink-colors'];
+  if (colorRoot) {
+    for (const button of colorRoot.querySelectorAll('[data-color]')) {
+      const active = String(button.dataset.color).toLowerCase() === ink.color.toLowerCase();
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+  }
+  if (el['ink-color-custom']) el['ink-color-custom'].value = ink.color;
+
+  const widthRoot = el['ink-widths'];
+  if (widthRoot) {
+    for (const button of widthRoot.querySelectorAll('[data-width]')) {
+      const active = Math.abs(Number(button.dataset.width) - ink.width) < 0.01;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-pressed', String(active));
+    }
+  }
+  paintInkPreview();
+}
+
+function setInkColor(value, announce = false) {
+  if (!/^#[0-9a-f]{6}$/i.test(String(value || ''))) return;
+  ink.color = String(value).toLowerCase();
+  saveInkSettings();
+  syncInkControls();
+  if (announce) setMsg(`Draw color: ${inkColorName(ink.color)}`);
+}
+
+function setInkWidth(value, announce = false) {
+  const width = clamp(Number(value) || ink.width, 0.75, 12);
+  ink.width = Math.round(width * 100) / 100;
+  saveInkSettings();
+  syncInkControls();
+  if (announce) setMsg(`Draw boldness: ${inkWidthName(ink.width)} (${ink.width} pt)`);
+}
+
+function stepInkWidth(delta) {
+  const index = INK_WIDTHS.findIndex((w) => Math.abs(w.value - ink.width) < 0.01);
+  const next = index < 0 ? (delta > 0 ? 0 : INK_WIDTHS.length - 1) : clamp(index + delta, 0, INK_WIDTHS.length - 1);
+  setInkWidth(INK_WIDTHS[next].value, true);
+}
+
+function positionToolOptions(options, button) {
+  if (!options || !button) return;
+  const bar = document.querySelector('#toolbar').getBoundingClientRect();
+  const btn = button.getBoundingClientRect();
+  const width = options.offsetWidth || 318;
+  const height = options.offsetHeight || 240;
+  let left = btn.left - 8;
+  if (left + width > window.innerWidth - 8) left = btn.right - width + 8;
+  left = clamp(left, 8, Math.max(8, window.innerWidth - width - 8));
+  let top = bar.bottom + 8;
+  if (top + height > window.innerHeight - 8) top = Math.max(8, window.innerHeight - height - 8);
+  options.style.left = `${Math.round(left)}px`;
+  options.style.top = `${Math.round(top)}px`;
+  options.style.right = 'auto';
+}
+
+function showDrawOptions(show) {
+  if (!el['draw-options']) return;
+  ink.open = Boolean(show);
+  el['draw-options'].hidden = !ink.open;
+  const drawButton = document.querySelector('#tool-group [data-tool="ink"]');
+  if (drawButton) drawButton.setAttribute('aria-expanded', String(ink.open));
+  if (ink.open) {
+    positionToolOptions(el['draw-options'], drawButton);
+    requestAnimationFrame(paintInkPreview);
+  }
+}
+
+function setupInkControls() {
+  loadInkSettings();
+  const drawButton = document.querySelector('#tool-group [data-tool="ink"]');
+  if (drawButton) drawButton.setAttribute('aria-expanded', 'false');
+  if (!el['draw-options']) return;
+
+  el['ink-colors'].addEventListener('click', (ev) => {
+    const button = ev.target.closest('[data-color]');
+    if (button) setInkColor(button.dataset.color, true);
+  });
+  el['ink-color-custom'].addEventListener('input', () => setInkColor(el['ink-color-custom'].value));
+  el['ink-color-custom'].addEventListener('change', () => setMsg(`Draw color: ${inkColorName(ink.color)}`));
+  el['ink-widths'].addEventListener('click', (ev) => {
+    const button = ev.target.closest('[data-width]');
+    if (button) setInkWidth(Number(button.dataset.width), true);
+  });
+  syncInkControls();
+}
+
+function textFontName(value) {
+  return (TEXT_FONTS[value] || TEXT_FONTS.sans).label;
+}
+
+function loadTextStyle() {
+  try {
+    const color = localStorage.getItem(TEXT_COLOR_KEY);
+    if (/^#[0-9a-f]{6}$/i.test(color || '')) textStyle.color = color.toLowerCase();
+    const font = localStorage.getItem(TEXT_FONT_KEY);
+    if (font && TEXT_FONTS[font]) textStyle.font = font;
+    const size = Number(localStorage.getItem(TEXT_SIZE_KEY));
+    if (Number.isFinite(size) && size >= 8 && size <= 72) textStyle.size = size;
+  } catch {
+    /* preferences are optional */
+  }
+}
+
+function saveTextStyle() {
+  try {
+    localStorage.setItem(TEXT_COLOR_KEY, textStyle.color);
+    localStorage.setItem(TEXT_FONT_KEY, textStyle.font);
+    localStorage.setItem(TEXT_SIZE_KEY, String(textStyle.size));
+  } catch {
+    /* ignore */
+  }
+}
+
+function paintTextPreview() {
+  const canvas = el['text-preview'];
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = 290;
+  const h = 36;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, w, h);
+  const font = TEXT_FONTS[textStyle.font] || TEXT_FONTS.sans;
+  const size = Math.min(24, textStyle.size);
+  ctx.fillStyle = textStyle.color;
+  ctx.font = `${font.weight} ${size}px ${font.css}`;
+  ctx.textBaseline = 'middle';
+  ctx.fillText('The quick brown fox', 12, h / 2 + 1);
+}
+
+function syncTextControls() {
+  const button = document.querySelector('#tool-group [data-tool="text"]');
+  if (button) button.style.setProperty('--text-color', textStyle.color);
+  if (el['text-options']) el['text-options'].style.setProperty('--ink-color', textStyle.color);
+
+  const colorRoot = el['text-colors'];
+  if (colorRoot) {
+    for (const swatch of colorRoot.querySelectorAll('[data-text-color]')) {
+      const active = String(swatch.dataset.textColor).toLowerCase() === textStyle.color.toLowerCase();
+      swatch.classList.toggle('is-active', active);
+      swatch.setAttribute('aria-pressed', String(active));
+    }
+  }
+  if (el['text-color-custom']) el['text-color-custom'].value = textStyle.color;
+
+  const fontRoot = el['text-fonts'];
+  if (fontRoot) {
+    for (const option of fontRoot.querySelectorAll('[data-font]')) {
+      const active = option.dataset.font === textStyle.font;
+      option.classList.toggle('is-active', active);
+      option.setAttribute('aria-pressed', String(active));
+    }
+  }
+  const sizeRoot = el['text-sizes'];
+  if (sizeRoot) {
+    for (const option of sizeRoot.querySelectorAll('[data-size]')) {
+      const active = Math.abs(Number(option.dataset.size) - textStyle.size) < 0.01;
+      option.classList.toggle('is-active', active);
+      option.setAttribute('aria-pressed', String(active));
+    }
+  }
+  paintTextPreview();
+}
+
+function setTextColor(value, announce = false) {
+  if (!/^#[0-9a-f]{6}$/i.test(String(value || ''))) return;
+  textStyle.color = String(value).toLowerCase();
+  saveTextStyle();
+  syncTextControls();
+  if (announce) setMsg(`Text color: ${inkColorName(textStyle.color)}`);
+}
+
+function setTextFont(value, announce = false) {
+  if (!TEXT_FONTS[value]) return;
+  textStyle.font = value;
+  saveTextStyle();
+  syncTextControls();
+  if (announce) setMsg(`Text font: ${textFontName(value)}`);
+}
+
+function setTextSize(value, announce = false) {
+  textStyle.size = Math.round(clamp(Number(value) || 12, 8, 72) * 10) / 10;
+  saveTextStyle();
+  syncTextControls();
+  if (announce) setMsg(`Text size: ${textStyle.size} pt`);
+}
+
+function showTextOptions(show) {
+  if (!el['text-options']) return;
+  textStyle.open = Boolean(show);
+  el['text-options'].hidden = !textStyle.open;
+  const button = document.querySelector('#tool-group [data-tool="text"]');
+  if (button) button.setAttribute('aria-expanded', String(textStyle.open));
+  if (textStyle.open) {
+    positionToolOptions(el['text-options'], button);
+    requestAnimationFrame(paintTextPreview);
+  }
+}
+
+function setupTextControls() {
+  loadTextStyle();
+  const button = document.querySelector('#tool-group [data-tool="text"]');
+  if (button) button.setAttribute('aria-expanded', 'false');
+  if (!el['text-options']) return;
+
+  el['text-colors'].addEventListener('click', (ev) => {
+    const swatch = ev.target.closest('[data-text-color]');
+    if (swatch) setTextColor(swatch.dataset.textColor, true);
+  });
+  el['text-color-custom'].addEventListener('input', () => setTextColor(el['text-color-custom'].value));
+  el['text-color-custom'].addEventListener('change', () => setMsg(`Text color: ${inkColorName(textStyle.color)}`));
+  el['text-fonts'].addEventListener('click', (ev) => {
+    const option = ev.target.closest('[data-font]');
+    if (option) setTextFont(option.dataset.font, true);
+  });
+  el['text-sizes'].addEventListener('click', (ev) => {
+    const option = ev.target.closest('[data-size]');
+    if (option) setTextSize(Number(option.dataset.size), true);
+  });
+  syncTextControls();
+}
+
+function setTool(next, options = {}) {
+  const reopening = tool === next;
   tool = next;
   for (const button of document.querySelectorAll('#tool-group .tool')) {
     button.classList.toggle('is-active', button.dataset.tool === next);
   }
+  if (next !== 'select' && state) state.selected = null;
+  if (next === 'ink') {
+    const toggle = Boolean(options.toggle && reopening);
+    showTextOptions(false);
+    showDrawOptions(toggle ? !ink.open : true);
+  } else if (next === 'text') {
+    const toggle = Boolean(options.toggle && reopening);
+    showDrawOptions(false);
+    showTextOptions(toggle ? !textStyle.open : true);
+  } else {
+    showDrawOptions(false);
+    showTextOptions(false);
+  }
   if (hasDoc(state)) {
     for (const idx of state.pageOrder) layoutPage(state, idx);
   }
-  setMsg(next === 'select' ? '' : `${next} tool — drag on a page`);
+  setMsg(
+    next === 'select'
+      ? 'Select — click an annotation to move it, or drag a corner handle to resize'
+      : next === 'ink'
+        ? `Draw — ${inkWidthName(ink.width).toLowerCase()} ${inkColorName(ink.color).toLowerCase()} stroke`
+        : next === 'text'
+          ? `Text — ${textStyle.size} pt ${textFontName(textStyle.font).toLowerCase()}, ${inkColorName(textStyle.color).toLowerCase()}`
+          : `${next} tool — drag on a page`
+  );
 }
 
 async function rotateCurrent(s) {
@@ -2722,6 +3485,7 @@ async function deleteCurrent(s) {
   if (entry && s.io) s.io.unobserve(entry.div);
   s.pageOrder.splice(pos, 1);
   s.pageEls.delete(idx);
+  s.selected = null;
   const thumb = s.thumbEls.get(idx);
   if (thumb) thumb.remove();
   s.thumbEls.delete(idx);
@@ -2753,7 +3517,7 @@ async function openInNewTab(doc) {
     return existing;
   }
   const tab = newTab();
-  await openBytes(tab, doc.bytes, doc.name, doc.path);
+  await openBytes(tab, doc.bytes, doc.name, doc.path, doc.position ? { position: doc.position } : {});
   if (doc.path) refreshRecentFiles();
   return tab;
 }
@@ -2795,6 +3559,9 @@ function renderRecentFiles(items) {
   const valid = Array.isArray(items) ? items : [];
   el['recent-files'].hidden = !valid.length;
   for (const item of valid) {
+    const row = document.createElement('div');
+    row.className = 'recent-row';
+
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'recent-item';
@@ -2808,7 +3575,26 @@ function renderRecentFiles(items) {
     folder.textContent = item.folder;
     button.append(name, folder);
     button.addEventListener('click', () => openPathInNewTab(item.path));
-    list.appendChild(button);
+
+    // Removing a file here also drops it from the taskbar Jump List and
+    // deletes its saved reading position.
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'recent-remove';
+    remove.title = `Remove “${item.name}” from recent files`;
+    remove.setAttribute('aria-label', `Remove ${item.name} from recent files`);
+    remove.textContent = '\u00d7';
+    remove.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      try {
+        renderRecentFiles(await window.omnipdf.removeRecent(item.path));
+      } catch {
+        refreshRecentFiles();
+      }
+    });
+
+    row.append(button, remove);
+    list.appendChild(row);
   }
 }
 
@@ -3166,6 +3952,17 @@ function bindUpdates() {
 
 function bind() {
   setupSignaturePad();
+  setupInkControls();
+  setupTextControls();
+
+  // Persist the active reading position before the window goes away.
+  // Background tabs were already flushed when they were switched away from.
+  window.addEventListener('beforeunload', () => {
+    if (state) flushReadingPosition(state);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && state) flushReadingPosition(state);
+  });
 
   window.addEventListener('beforeunload', (ev) => {
     if (allowUnload) return;
@@ -3233,6 +4030,71 @@ function bind() {
   el['btn-actual'].addEventListener('click', () => {
     if (state) actualSize(state);
   });
+  // Fullscreen is a reading mode: hide the app chrome and fit the current
+  // page to the window, then put both back when the user leaves. The native
+  // window state stays authoritative, so F11 and the View menu go through the
+  // same onFullscreen event as the toolbar button.
+  let fullscreenRestore = null;
+  let fullscreenFitTimer = 0;
+  const fitFullscreenAfterEnter = async () => {
+    // Let the chrome collapse and the native resize land before measuring.
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await fitActivePageToFullscreen();
+  };
+  const restoreFullscreenZoom = async () => {
+    const restore = fullscreenRestore;
+    fullscreenRestore = null;
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const s = state;
+    if (!restore || restore.tab !== s || !s || !hasDoc(s)) return;
+    await setScale(s, restore.scale);
+  };
+  const syncFullscreenButton = (isFullscreen) => {
+    const active = Boolean(isFullscreen);
+    el['btn-fullscreen'].classList.toggle('is-active', active);
+    el['btn-fullscreen'].setAttribute('aria-pressed', String(active));
+    el['btn-fullscreen'].title = active
+      ? 'Exit full screen (F11)'
+      : 'Enter full screen (F11)';
+    const wasFullscreen = document.body.classList.contains('is-fullscreen');
+    document.body.classList.toggle('is-fullscreen', active);
+    if (active && !wasFullscreen) {
+      fullscreenRestore = state && hasDoc(state) ? { tab: state, scale: state.scale } : null;
+      fitFullscreenAfterEnter().catch(() => {});
+    } else if (!active && wasFullscreen) {
+      restoreFullscreenZoom().catch(() => {});
+    }
+  };
+  // The native transition can finish its resize after the first fit attempt.
+  window.addEventListener('resize', () => {
+    if (!document.body.classList.contains('is-fullscreen')) return;
+    window.clearTimeout(fullscreenFitTimer);
+    fullscreenFitTimer = window.setTimeout(() => {
+      fullscreenFitTimer = 0;
+      const s = state;
+      if (s && hasDoc(s)) fitActivePageToFullscreen(s).catch(() => {});
+    }, 120);
+  });
+  el['btn-fullscreen'].addEventListener('click', () => {
+    window.omnipdf
+      .toggleFullscreen()
+      .then((isFullscreen) => syncFullscreenButton(Boolean(isFullscreen)))
+      .catch(() => {});
+  });
+  window.omnipdf.onFullscreen(syncFullscreenButton);
+  // A dialog closed by Escape can leave focus on one of its controls. Clear
+  // that stale focus so the next Escape belongs to the page, not a hidden
+  // textarea (which would block the fullscreen exit fallback).
+  for (const dialog of document.querySelectorAll('dialog')) {
+    dialog.addEventListener('close', () => {
+      // Focus restoration happens after the close event, so clear it next tick.
+      setTimeout(() => {
+        if (document.activeElement && dialog.contains(document.activeElement)) {
+          document.activeElement.blur();
+        }
+      }, 0);
+    });
+  }
   el['zoom-label'].addEventListener('focus', () => el['zoom-label'].select());
   el['zoom-label'].addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
@@ -3251,7 +4113,7 @@ function bind() {
   el['btn-find-next'].addEventListener('click', () => stepFind(1));
 
   for (const button of document.querySelectorAll('#tool-group .tool')) {
-    button.addEventListener('click', () => setTool(button.dataset.tool));
+    button.addEventListener('click', () => setTool(button.dataset.tool, { toggle: true }));
   }
 
   el.search.addEventListener('input', () => {
@@ -3277,7 +4139,10 @@ function bind() {
   let scrollTimer = null;
   el.viewer.addEventListener('scroll', () => {
     window.clearTimeout(scrollTimer);
-    scrollTimer = window.setTimeout(() => updateCurrentPage(state), 90);
+    scrollTimer = window.setTimeout(() => {
+      updateCurrentPage(state);
+      queueReadingPosition(state);
+    }, 90);
   });
   el.viewer.addEventListener('wheel', onZoomWheel, { passive: false });
   el.viewer.addEventListener('touchstart', onTouchStart, { passive: false, capture: true });
@@ -3312,6 +4177,18 @@ function bind() {
       return;
     }
     if (!isEditingTarget(ev.target) && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      if (ev.key.toLowerCase() === 'p') {
+        ev.preventDefault();
+        setTool('ink', { toggle: true });
+        return;
+      }
+      if (ev.key === '[' || ev.key === ']') {
+        ev.preventDefault();
+        stepInkWidth(ev.key === ']' ? 1 : -1);
+        return;
+      }
+    }
+    if (!isEditingTarget(ev.target) && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
       if (ev.key === 'PageDown' || ev.key === 'PageUp') {
         if (!hasDoc(state)) return;
         ev.preventDefault();
@@ -3332,6 +4209,16 @@ function bind() {
         el.search.blur();
         return;
       }
+      if (ink.open) {
+        ev.preventDefault();
+        showDrawOptions(false);
+        return;
+      }
+      if (textStyle.open) {
+        ev.preventDefault();
+        showTextOptions(false);
+        return;
+      }
       if (state && state.signPlacement) {
         cancelSignPlacement(state);
         return;
@@ -3342,6 +4229,26 @@ function bind() {
         el['btn-sign'].classList.remove('is-active');
         for (const idx of state.pageOrder) layoutPage(state, idx);
         setMsg('');
+        return;
+      }
+      // Escape is the second way out of the chrome-less fullscreen reading
+      // mode. Only take it when no dialog, popover, editor or tool owns the
+      // key, so existing Escape behavior keeps priority.
+      const staleDialogFocus =
+        ev.target instanceof Element &&
+        Boolean(ev.target.closest('dialog')) &&
+        !ev.target.closest('dialog[open]');
+      if (
+        !ev.defaultPrevented &&
+        !document.querySelector('dialog[open]') &&
+        (!isEditingTarget(ev.target) || staleDialogFocus) &&
+        document.body.classList.contains('is-fullscreen')
+      ) {
+        ev.preventDefault();
+        window.omnipdf
+          .toggleFullscreen()
+          .then((isFullscreen) => syncFullscreenButton(Boolean(isFullscreen)))
+          .catch(() => {});
       }
     }
   });
@@ -3377,7 +4284,7 @@ function bind() {
     const filePath = payload && typeof payload === 'object' ? payload.path : '';
     if (action === 'open' || action === 'newTab') openFile();
     else if (action === 'openRecent') openPathInNewTab(filePath);
-    else if (action === 'recentCleared') refreshRecentFiles();
+    else if (action === 'recentCleared' || action === 'recentChanged') refreshRecentFiles();
     else if (action === 'closeTab') closeTab(state);
     else if (action === 'nextTab') cycleTabs(1);
     else if (action === 'prevTab') cycleTabs(-1);
@@ -3573,8 +4480,1078 @@ async function smokeLayoutCheck(baseBytes, variantBytes) {
   };
 }
 
+/* Fullscreen regression: entering fullscreen must hide the app chrome and fit
+   the current page inside the viewer; leaving must restore both the chrome and
+   the exact zoom the user had. Clicking twice also proves the first click
+   reached the real BrowserWindow: if the window had not entered fullscreen,
+   the second toggle would report true instead of false. */
+async function smokeFullscreenCheck(tab) {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFor = async (predicate, timeout = 5000) => {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await wait(50);
+    }
+    return Boolean(predicate());
+  };
+  const button = el['btn-fullscreen'];
+  const chrome = ['toolbar', 'tabbar', 'sidebar', 'statusbar'].map((id) =>
+    document.getElementById(id)
+  );
+  const chromeVisible = () =>
+    chrome.every(
+      (node) =>
+        node && getComputedStyle(node).display !== 'none' && node.getClientRects().length > 0
+    );
+  const result = {
+    exists: Boolean(button && button.isConnected),
+    entered: false,
+    chromeHidden: false,
+    pageFitted: false,
+    enteredLabel: '',
+    enteredLabelMatches: false,
+    tabSwitchCheck: false,
+    escapePopoverCheck: false,
+    escapeDialogCheck: false,
+    escapeExitCheck: false,
+    exited: false,
+    chromeRestored: false,
+    exitedLabel: '',
+    check: false,
+  };
+  if (!result.exists) return result;
+
+  const pressed = () => button.getAttribute('aria-pressed') === 'true';
+  const inFullscreen = () => document.body.classList.contains('is-fullscreen');
+  const withTimeout = async (label, promise, ms = 10000) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`fullscreen step timed out: ${label}`)), ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Set a non-default zoom with an exact label to preserve.
+  el['zoom-label'].value = '150%';
+  el['zoom-label'].dispatchEvent(new Event('blur'));
+  await waitFor(() => Math.abs(tab.scale - 1.5) < 0.0001);
+  const startLabel = el['zoom-label'].value;
+  const startScale = tab.scale;
+
+  button.click();
+  result.entered =
+    (await waitFor(() => pressed() && inFullscreen())) && pressed() && inFullscreen();
+  result.chromeHidden = !chromeVisible();
+
+  // The native fullscreen resize can land after the first fit attempt. Wait
+  // for the viewer height to stop changing, then let the resize debounce refit.
+  let lastViewerHeight = -1;
+  for (let i = 0; i < 30; i += 1) {
+    await wait(120);
+    const height = el.viewer.clientHeight;
+    if (height === lastViewerHeight) break;
+    lastViewerHeight = height;
+  }
+  await wait(180);
+
+  const pageFits = (s = tab) => {
+    const entry = s.pageEls.get(s.pageOrder[s.current]);
+    if (!entry || !entry.div) return false;
+    const viewerBox = el.viewer.getBoundingClientRect();
+    const pageBox = entry.div.getBoundingClientRect();
+    return (
+      viewerBox.width > 0 &&
+      viewerBox.height > 0 &&
+      pageBox.width > 0 &&
+      pageBox.height > 0 &&
+      pageBox.width <= viewerBox.width + 0.5 &&
+      pageBox.height <= viewerBox.height + 0.5 &&
+      pageBox.top >= viewerBox.top - 0.5 &&
+      pageBox.bottom <= viewerBox.bottom + 0.5 &&
+      pageBox.left >= viewerBox.left - 0.5 &&
+      pageBox.right <= viewerBox.right + 0.5 &&
+      pageBox.height >= viewerBox.height * 0.5
+    );
+  };
+  result.pageFitted = await waitFor(() => pageFits(tab));
+  const fittedScale = tab.scale;
+  result.enteredLabel = el['zoom-label'].value;
+  result.enteredLabelMatches =
+    Math.abs(fittedScale - startScale) > 0.001 &&
+    result.enteredLabel === `${Math.round(fittedScale * 100)}%`;
+
+  // Switching tabs or opening a document in fullscreen must refit the newly
+  // active page, even when that tab was left at an overflowing zoom.
+  await withTimeout('reset zoom', setScale(tab, 1.5));
+  await waitFor(() => Math.abs(tab.scale - 1.5) < 0.0001);
+  const staleFitted = pageFits(tab);
+  const second = newTab();
+  await withTimeout(
+    'open second document',
+    openBytes(second, tab.bytes.slice(), 'fullscreen-second.pdf', null)
+  );
+  const secondScale = second.scale;
+  const secondFitted = pageFits(second);
+  await withTimeout('switch back', activateTab(tab));
+  const backScale = tab.scale;
+  const backFitted = pageFits(tab);
+  result.tabSwitch = {
+    staleScale: 1.5,
+    staleFitted,
+    secondScale,
+    secondFitted,
+    backScale,
+    backFitted,
+    tabs: tabs.length,
+  };
+  result.tabSwitchCheck =
+    state === tab &&
+    tabs.length === 2 &&
+    secondFitted &&
+    Math.abs(backScale - fittedScale) < 0.01 &&
+    backFitted;
+  await withTimeout('close second tab', closeTab(second));
+
+  // Escape must close an open tool popover first, leaving fullscreen alone,
+  // and only the next press may exit reading mode.
+  const drawOptions = el['draw-options'];
+  document.querySelector('#tool-group [data-tool="ink"]').click();
+  await wait(60);
+  const popoverOpened = !drawOptions.hidden;
+  const popoverKeySent = await window.omnipdf.smokeKey('Escape');
+  const popoverClosed = await waitFor(() => drawOptions.hidden, 2000);
+  result.escapePopover = { popoverOpened, popoverKeySent, popoverClosed };
+  result.escapePopoverCheck =
+    popoverOpened && popoverKeySent && popoverClosed && pressed() && inFullscreen();
+
+  // An open dialog also owns Escape. Send a real key through Electron's input
+  // pipeline so the native dialog close is exercised, not just our handler.
+  if (!el['dlg-text'].open) el['dlg-text'].showModal();
+  await wait(60);
+  const dialogOpened = el['dlg-text'].open;
+  const hasSmokeKey = typeof window.omnipdf.smokeKey === 'function';
+  const keySent = hasSmokeKey ? await window.omnipdf.smokeKey('Escape') : false;
+  const dialogClosed = await waitFor(() => !el['dlg-text'].open, 3000);
+  result.escapeDialog = {
+    dialogOpened,
+    hasSmokeKey,
+    keySent,
+    dialogClosed,
+    stillFullscreen: pressed() && inFullscreen(),
+  };
+  result.escapeDialogCheck = Boolean(
+    dialogOpened && keySent && dialogClosed && pressed() && inFullscreen()
+  );
+  if (el['dlg-text'].open) el['dlg-text'].close();
+
+  const activeBefore = document.activeElement
+    ? `${document.activeElement.tagName}${document.activeElement.id ? `#${document.activeElement.id}` : ''}`
+    : '';
+  let escapeEvents = 0;
+  const trackEscape = (event) => {
+    if (event.key === 'Escape') escapeEvents += 1;
+  };
+  document.addEventListener('keydown', trackEscape, true);
+  const exitKeySent = await window.omnipdf.smokeKey('Escape');
+  const exitedByKey = await waitFor(() => !pressed() && !inFullscreen());
+  document.removeEventListener('keydown', trackEscape, true);
+  result.escapeExit = { keySent: exitKeySent, escapeEvents, activeBefore, exitedByKey };
+  result.escapeExitCheck = exitKeySent && exitedByKey;
+  if (!result.escapeExitCheck) button.click();
+  result.exited =
+    (await waitFor(() => !pressed() && !inFullscreen())) && !pressed() && !inFullscreen();
+  setTool('select');
+  await waitFor(() => Math.abs(tab.scale - startScale) < 0.0001);
+  result.exitedLabel = el['zoom-label'].value;
+  result.chromeRestored = chromeVisible();
+  result.check =
+    result.entered &&
+    result.chromeHidden &&
+    result.pageFitted &&
+    result.enteredLabelMatches &&
+    result.tabSwitchCheck &&
+    result.escapePopoverCheck &&
+    result.escapeDialogCheck &&
+    result.escapeExitCheck &&
+    result.exited &&
+    result.chromeRestored &&
+    result.exitedLabel === startLabel &&
+    Math.abs(tab.scale - startScale) < 0.0001;
+  result.startLabel = startLabel;
+  result.startScale = startScale;
+  result.enteredScale = fittedScale;
+  result.finalScale = tab.scale;
+  return result;
+}
+
+/* Reading-position regression: save a place in a long document, close it, and
+   reopen it through the same file/recent path the UI uses. The viewer and the
+   left thumbnail navigator must both return to the saved page. */
+async function smokeReadingPositionCheck(positionPath) {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFor = async (predicate, timeout = 10000) => {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await wait(50);
+    }
+    return Boolean(predicate());
+  };
+  const result = { ok: false };
+  if (!positionPath) return { ...result, error: 'missing reading-position path' };
+  const targetPage = 45;
+  const targetOffset = 0.4;
+  let tab = null;
+  try {
+    await openPathInNewTab(positionPath);
+    tab = state;
+    result.opened = Boolean(
+      tab &&
+        tab.filePath &&
+        tab.filePath.toLowerCase() === positionPath.toLowerCase() &&
+        tab.pageOrder.length >= 16
+    );
+    if (!result.opened) throw new Error('long document did not open from disk');
+
+    scrollToPage(tab, targetPage);
+    await wait(150);
+    const pageEl = tab.pageEls.get(tab.pageOrder[targetPage]);
+    if (!pageEl) throw new Error('saved target page is missing');
+    const viewerTop = el.viewer.getBoundingClientRect().top;
+    const pageBox = pageEl.div.getBoundingClientRect();
+    el.viewer.scrollTop += pageBox.top - viewerTop + pageBox.height * targetOffset;
+    updateCurrentPage(tab);
+    // Let the 500 ms debounced reading-position save reach the main process.
+    await wait(900);
+    result.saved = readingPosition(tab);
+    result.savedPage = tab.current;
+    const storedDoc = await window.omnipdf.openPath(positionPath);
+    result.stored = storedDoc && storedDoc.position ? storedDoc.position : null;
+
+    await closeTab(tab);
+    tab = null;
+    await wait(250);
+
+    await openPathInNewTab(positionPath);
+    tab = state;
+    result.reopened = Boolean(
+      tab && tab.filePath && tab.filePath.toLowerCase() === positionPath.toLowerCase()
+    );
+    const earlyThumb = tab.thumbEls.get(tab.pageOrder[targetPage]);
+    const earlySidebar = document.getElementById('sidebar');
+    const earlySidebarBox = earlySidebar.getBoundingClientRect();
+    const earlyThumbBox = earlyThumb ? earlyThumb.getBoundingClientRect() : null;
+    result.early = {
+      done: Boolean(earlyThumb && earlyThumb.dataset.done === '1'),
+      active: Boolean(earlyThumb && earlyThumb.classList.contains('is-current')),
+      visible: Boolean(
+        earlyThumbBox &&
+          earlyThumbBox.top >= earlySidebarBox.top - 1.5 &&
+          earlyThumbBox.bottom <= earlySidebarBox.bottom + 1.5
+      ),
+      scrollTop: Math.round(earlySidebar.scrollTop),
+    };
+    // Checking only the finished strip cannot see the reflow: the final
+    // recenter hides the fact that the active page slid out of view while
+    // thumbnails grew. Sample throughout rendering so a thumbnail that
+    // reserves the wrong height fails the check.
+    const strip = document.getElementById('sidebar');
+    const midRender = {
+      samples: 0,
+      deepSamples: 0,
+      invisible: 0,
+      visibleThroughout: true,
+      pendingAtStart: 0,
+      pendingAtEnd: 0,
+    };
+    const pendingThumbs = () =>
+      [...tab.thumbEls.values()].filter((thumb) => thumb.dataset.done !== '1').length;
+    midRender.pendingAtStart = pendingThumbs();
+    const midDeadline = Date.now() + 15000;
+    while (Date.now() < midDeadline) {
+      const pending = pendingThumbs();
+      midRender.pendingAtEnd = pending;
+      if (pending === 0) break;
+      const stripBox = strip.getBoundingClientRect();
+      const active = tab.thumbEls.get(tab.pageOrder[targetPage]);
+      const activeBox = active ? active.getBoundingClientRect() : null;
+      const visible = Boolean(
+        activeBox &&
+          activeBox.top >= stripBox.top - 1.5 &&
+          activeBox.bottom <= stripBox.bottom + 1.5
+      );
+      midRender.samples += 1;
+      if (pending >= 10) midRender.deepSamples += 1;
+      if (!visible) midRender.invisible += 1;
+      midRender.visibleThroughout = midRender.visibleThroughout && visible;
+      await wait(20);
+    }
+    midRender.ok =
+      midRender.pendingAtStart >= 10 &&
+      midRender.samples > 0 &&
+      midRender.deepSamples > 0 &&
+      midRender.visibleThroughout;
+    result.midRender = midRender;
+
+    result.thumbsRendered = await waitFor(() =>
+      [...tab.thumbEls.values()].every((thumb) => thumb.dataset.done === '1')
+    );
+
+    const reopenedEntry = tab.pageEls.get(tab.pageOrder[targetPage]);
+    const reopenedViewerTop = el.viewer.getBoundingClientRect().top;
+    const reopenedBox = reopenedEntry ? reopenedEntry.div.getBoundingClientRect() : null;
+    const restoredOffset = reopenedBox
+      ? (reopenedViewerTop - reopenedBox.top) / Math.max(1, reopenedBox.height)
+      : -1;
+    const thumb = tab.thumbEls.get(tab.pageOrder[targetPage]);
+    const sidebar = document.getElementById('sidebar');
+    const sidebarBox = sidebar.getBoundingClientRect();
+    const thumbBox = thumb ? thumb.getBoundingClientRect() : null;
+    const thumbVisible = Boolean(
+      thumbBox && thumbBox.top >= sidebarBox.top - 1.5 && thumbBox.bottom <= sidebarBox.bottom + 1.5
+    );
+    result.page = tab.current;
+    result.label = el['page-input'].value;
+    result.offset = Number(restoredOffset.toFixed(3));
+    result.activeThumb = Boolean(thumb && thumb.classList.contains('is-current'));
+    result.thumbVisible = thumbVisible;
+    result.sidebarScrollTop = Math.round(sidebar.scrollTop);
+    result.ok =
+      result.opened &&
+      result.savedPage === targetPage &&
+      Boolean(result.stored && result.stored.page === targetPage) &&
+      Math.abs((result.stored ? result.stored.offset : -1) - targetOffset) <= 0.06 &&
+      result.reopened &&
+      result.early.active &&
+      result.early.visible &&
+      result.midRender.ok &&
+      result.page === targetPage &&
+      result.label === String(targetPage + 1) &&
+      result.thumbsRendered &&
+      result.activeThumb &&
+      result.thumbVisible &&
+      result.sidebarScrollTop > 0 &&
+      Math.abs(restoredOffset - targetOffset) <= 0.06;
+    return result;
+  } finally {
+    if (tab && !tab.closed) await closeTab(tab);
+    try {
+      await window.omnipdf.removeRecent(positionPath);
+    } catch {
+      /* recents are a convenience */
+    }
+  }
+}
+
+/* Annotation editor regression: the Draw and Text popovers must expose and
+   persist their style choices, and the Select tool must move and resize both
+   ink and text annotations through the real pointer handlers. */
+async function smokeAnnotationCheck(tab, savePath) {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const inkBefore = { color: ink.color, width: ink.width };
+  const textBefore = { color: textStyle.color, font: textStyle.font, size: textStyle.size };
+  const storedBefore = {
+    inkColor: localStorage.getItem(INK_COLOR_KEY),
+    inkWidth: localStorage.getItem(INK_WIDTH_KEY),
+    textColor: localStorage.getItem(TEXT_COLOR_KEY),
+    textFont: localStorage.getItem(TEXT_FONT_KEY),
+    textSize: localStorage.getItem(TEXT_SIZE_KEY),
+  };
+  const created = [];
+  let verdict = { ok: false };
+
+  try {
+    setTool('select');
+    scrollToPage(tab, 0);
+    await wait(250);
+
+    // Pin a non-100% zoom before the annotation checks: the text preview must
+    // scale its font to match the PDF at any zoom, so the regression is only
+    // meaningful away from 1:1.
+    await setScale(tab, 1.5);
+    let entry = tab.pageEls.get(tab.pageOrder[0]);
+    for (let i = 0; i < 100; i += 1) {
+      if (entry && entry.vp) break;
+      await wait(50);
+      entry = tab.pageEls.get(tab.pageOrder[0]);
+    }
+    if (!entry || !entry.vp) throw new Error('annotation page not ready');
+    let pageRect = entry.div.getBoundingClientRect();
+    const viewerRect = el.viewer.getBoundingClientRect();
+    const layer = entry.div.querySelector('.anno-layer');
+    const fire = (type, x, y, buttons, target) =>
+      (target || layer).dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons,
+          clientX: x,
+          clientY: y,
+        })
+      );
+    const gesture = (x1, y1, x2, y2, target, steps = 8) => {
+      fire('pointerdown', x1, y1, 1, layer);
+      for (let i = 1; i <= steps; i += 1) {
+        const t = i / steps;
+        fire('pointermove', Math.round(x1 + (x2 - x1) * t), Math.round(y1 + (y2 - y1) * t), 1, target);
+      }
+      fire('pointerup', x2, y2, 0, target);
+    };
+    const tap = (x, y) => {
+      fire('pointerdown', x, y, 1, layer);
+      fire('pointerup', x, y, 0, window);
+    };
+    const abs = (x, y) => ({ x: pageRect.left + x, y: pageRect.top + y });
+
+    // 1. Draw popover: visible, below the toolbar, and its choices stick.
+    const toolbarRect = document.querySelector('#toolbar').getBoundingClientRect();
+    const inkButton = document.querySelector('#tool-group [data-tool="ink"]');
+    const textButton = document.querySelector('#tool-group [data-tool="text"]');
+    inkButton.click();
+    await wait(60);
+    const drawOptions = el['draw-options'];
+    const drawRect = drawOptions.getBoundingClientRect();
+    const drawPopoverCheck =
+      !drawOptions.hidden &&
+      inkButton.getAttribute('aria-expanded') === 'true' &&
+      drawRect.top >= toolbarRect.bottom - 0.5 &&
+      drawRect.left >= -0.5 &&
+      drawRect.right <= window.innerWidth + 0.5 &&
+      drawRect.bottom <= window.innerHeight + 0.5;
+    el['ink-colors'].querySelector('[data-color="#10b981"]').click();
+    el['ink-widths'].querySelector('[data-width="7"]').click();
+    const inkStyleCheck =
+      ink.color === '#10b981' &&
+      ink.width === 7 &&
+      localStorage.getItem(INK_COLOR_KEY) === '#10b981' &&
+      localStorage.getItem(INK_WIDTH_KEY) === '7' &&
+      Boolean(el['ink-colors'].querySelector('[data-color="#10b981"].is-active')) &&
+      Boolean(el['ink-widths'].querySelector('[data-width="7"].is-active'));
+
+    // 2. Text popover: opening it closes Draw, and its choices stick.
+    textButton.click();
+    await wait(60);
+    const textOptions = el['text-options'];
+    const textRect = textOptions.getBoundingClientRect();
+    const textPopoverCheck =
+      drawOptions.hidden &&
+      !textOptions.hidden &&
+      textButton.getAttribute('aria-expanded') === 'true' &&
+      textRect.top >= toolbarRect.bottom - 0.5 &&
+      textRect.left >= -0.5 &&
+      textRect.right <= window.innerWidth + 0.5 &&
+      textRect.bottom <= window.innerHeight + 0.5;
+    el['text-colors'].querySelector('[data-text-color="#8b5cf6"]').click();
+    el['text-fonts'].querySelector('[data-font="serif"]').click();
+    el['text-sizes'].querySelector('[data-size="22"]').click();
+    const textStyleCheck =
+      textStyle.color === '#8b5cf6' &&
+      textStyle.font === 'serif' &&
+      textStyle.size === 22 &&
+      localStorage.getItem(TEXT_COLOR_KEY) === '#8b5cf6' &&
+      localStorage.getItem(TEXT_FONT_KEY) === 'serif' &&
+      localStorage.getItem(TEXT_SIZE_KEY) === '22' &&
+      Boolean(el['text-colors'].querySelector('[data-text-color="#8b5cf6"].is-active')) &&
+      Boolean(el['text-fonts'].querySelector('[data-font="serif"].is-active')) &&
+      Boolean(el['text-sizes'].querySelector('[data-size="22"].is-active'));
+
+    document.querySelector('[data-tool="select"]').click();
+    await wait(60);
+    const popoverCloseCheck =
+      drawOptions.hidden &&
+      textOptions.hidden &&
+      inkButton.getAttribute('aria-expanded') === 'false' &&
+      textButton.getAttribute('aria-expanded') === 'false';
+    const popoverCheck = drawPopoverCheck && inkStyleCheck && textPopoverCheck && textStyleCheck && popoverCloseCheck;
+
+    // 3. Draw a diagonal ink stroke with the selected style. Toggle the
+    // popover shut first so it cannot sit over the test stroke.
+    inkButton.click();
+    await wait(60);
+    inkButton.click();
+    await wait(40);
+    const popoverToggleCheck =
+      drawOptions.hidden && inkButton.getAttribute('aria-expanded') === 'false';
+    const localBottom = viewerRect.bottom - pageRect.top;
+    const inkY = Math.max(170, Math.min(330, localBottom - 240));
+    const inkStartX = 120;
+    const inkEndX = 580;
+    gesture(
+      pageRect.left + inkStartX,
+      pageRect.top + inkY,
+      pageRect.left + inkEndX,
+      pageRect.top + inkY + 90,
+      layer,
+      10
+    );
+    await wait(100);
+    const inkAnn = tab.annotations[tab.annotations.length - 1];
+    const inkDrawCheck = Boolean(
+      inkAnn &&
+        inkAnn.type === 'ink' &&
+        inkAnn.color === '#10b981' &&
+        inkAnn.width === 7 &&
+        inkAnn.points.length >= 3
+    );
+    if (inkAnn) created.push(inkAnn.id);
+
+    // 4. Select, move, and resize the ink stroke through pointer events.
+    document.querySelector('[data-tool="select"]').click();
+    await wait(100);
+    entry = tab.pageEls.get(tab.pageOrder[0]);
+    pageRect = entry.div.getBoundingClientRect();
+    let inkMoveCheck = false;
+    let inkResizeCheck = false;
+    if (inkAnn) {
+      const mid = inkAnn.points[Math.floor(inkAnn.points.length / 2)];
+      const midPx = toViewport(entry.vp, mid[0], mid[1]);
+      const midAbs = abs(midPx[0], midPx[1]);
+      tap(midAbs.x, midAbs.y);
+      await wait(80);
+      const selected = tab.selected === inkAnn.id;
+      const firstBefore = toViewport(entry.vp, inkAnn.points[0][0], inkAnn.points[0][1]);
+      const pointsBefore = inkAnn.points.map((point) => [...point]);
+      gesture(midAbs.x, midAbs.y, midAbs.x + 80, midAbs.y + 50, window, 6);
+      await wait(100);
+      const firstAfter = toViewport(entry.vp, inkAnn.points[0][0], inkAnn.points[0][1]);
+      const shifts = inkAnn.points.map((point, i) => [
+        point[0] - pointsBefore[i][0],
+        point[1] - pointsBefore[i][1],
+      ]);
+      inkMoveCheck =
+        selected &&
+        Math.abs(firstAfter[0] - firstBefore[0] - 80) < 1.5 &&
+        Math.abs(firstAfter[1] - firstBefore[1] - 50) < 1.5 &&
+        shifts.every(
+          ([dx, dy]) => Math.abs(dx - shifts[0][0]) < 0.01 && Math.abs(dy - shifts[0][1]) < 0.01
+        ) &&
+        tab.history.entries[tab.history.index].label === 'Move annotation';
+
+      const boundsBefore = annotationBounds(inkAnn);
+      const pxBefore = viewportRect(entry.vp, boundsBefore);
+      const se = selectionHandles(inkAnn, entry.vp).find((handle) => handle.mode === 'se');
+      const seAbs = abs(se.x, se.y);
+      gesture(seAbs.x, seAbs.y, seAbs.x + 120, seAbs.y + 80, window, 6);
+      await wait(100);
+      const pxAfter = viewportRect(entry.vp, annotationBounds(inkAnn));
+      inkResizeCheck =
+        pxAfter.w > pxBefore.w + 80 &&
+        pxAfter.h > pxBefore.h + 50 &&
+        tab.history.entries[tab.history.index].label === 'Resize annotation';
+      verdict.inkResized = {
+        beforeW: Math.round(pxBefore.w),
+        beforeH: Math.round(pxBefore.h),
+        afterW: Math.round(pxAfter.w),
+        afterH: Math.round(pxAfter.h),
+      };
+    }
+
+    // 5. Create a text note through the text tool and its dialog.
+    document.querySelector('[data-tool="text"]').click();
+    await wait(60);
+    const textY = Math.min(inkY + 160, localBottom - 80);
+    gesture(
+      pageRect.left + 120,
+      pageRect.top + textY,
+      pageRect.left + 500,
+      pageRect.top + textY + 55,
+      layer,
+      8
+    );
+    let textDialogOpened = false;
+    for (let i = 0; i < 40 && !textDialogOpened; i += 1) {
+      await wait(25);
+      textDialogOpened = el['dlg-text'].open;
+    }
+    let textAnn = null;
+    if (textDialogOpened) {
+      el['text-value'].value = 'Violet serif 22';
+      el['dlg-text'].querySelector('button[value="ok"]').click();
+      for (let i = 0; i < 40; i += 1) {
+        await wait(25);
+        textAnn = tab.annotations.find((ann) => ann.type === 'text' && !created.includes(ann.id));
+        if (textAnn) break;
+      }
+    }
+    if (textAnn) created.push(textAnn.id);
+    const textCreateCheck = Boolean(
+      textAnn &&
+        textAnn.font === 'serif' &&
+        textAnn.textColor === '#8b5cf6' &&
+        textAnn.fontSize === 22 &&
+        textAnn.text === 'Violet serif 22'
+    );
+
+    // 5b. The editor preview must match the PDF that save() writes at each
+    // zoom. Build the same edited bytes save() uses, reopen them through
+    // PDF.js, render at the preview's pixel density, and compare the purple
+    // text ink boxes. Two zooms are required so a hard-coded scale factor
+    // cannot pass: the preview has to track the page scale at both.
+    let textPreviewCheck = false;
+    let textPreviewMatches = [];
+    if (textAnn) {
+      const waitForScale = async (target) => {
+        for (let i = 0; i < 120; i += 1) {
+          const pageEntry = tab.pageEls.get(tab.pageOrder[0]);
+          if (pageEntry && pageEntry.vp && Math.abs(pageEntry.vp.scale - target) < 0.01) {
+            const pageWidth = parseFloat(pageEntry.div.style.width);
+            const overlay = pageEntry.div.querySelector('.anno-layer');
+            const expectedWidth = Math.max(
+              1,
+              Math.floor(pageWidth * (pageEntry.overlayScale || DPR))
+            );
+            if (overlay && pageWidth > 0 && overlay.width === expectedWidth) {
+              return pageEntry;
+            }
+          }
+          await wait(50);
+        }
+        throw new Error(`annotation page did not settle at ${target}x`);
+      };
+
+      const textInkBox = (canvas, noteBox, overlayScale) => {
+        const pad = 8;
+        const left = Math.max(0, Math.floor((noteBox.x - pad) * overlayScale));
+        const top = Math.max(0, Math.floor((noteBox.y - pad) * overlayScale));
+        const right = Math.min(canvas.width, Math.ceil((noteBox.x + noteBox.w + pad) * overlayScale));
+        const bottom = Math.min(canvas.height, Math.ceil((noteBox.y + noteBox.h + pad) * overlayScale));
+        const w = right - left;
+        const h = bottom - top;
+        if (w < 4 || h < 4) return null;
+        const pixels = canvas.getContext('2d').getImageData(left, top, w, h).data;
+        let minX = w;
+        let minY = h;
+        let maxX = -1;
+        let maxY = -1;
+        let count = 0;
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const i = (y * w + x) * 4;
+            if (
+              pixels[i + 3] > 128 &&
+              Math.abs(pixels[i] - 139) < 45 &&
+              Math.abs(pixels[i + 1] - 92) < 45 &&
+              Math.abs(pixels[i + 2] - 246) < 45
+            ) {
+              count += 1;
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        return count
+          ? {
+              x: (left + minX) / overlayScale,
+              y: (top + minY) / overlayScale,
+              w: (maxX - minX + 1) / overlayScale,
+              h: (maxY - minY + 1) / overlayScale,
+            }
+          : null;
+      };
+
+      const compareTextPreview = async (pageEntry) => {
+        const overlayScale = pageEntry.overlayScale || DPR;
+        const noteBox = viewportRect(pageEntry.vp, textAnn.rect);
+        const previewInk = textInkBox(
+          pageEntry.div.querySelector('.anno-layer'),
+          noteBox,
+          overlayScale
+        );
+        const savedBytes = await buildEditedBytes(tab);
+        const savedTask = pdfjsLib.getDocument(pdfLoadOptions(savedBytes));
+        const savedDoc = await savedTask.promise;
+        let savedInk = null;
+        try {
+          const savedPage = await savedDoc.getPage(1);
+          const savedViewport = savedPage.getViewport({
+            scale: pageEntry.vp.scale * overlayScale,
+            rotation: pageEntry.vp.rotation,
+          });
+          const savedCanvas = document.createElement('canvas');
+          savedCanvas.width = Math.max(1, Math.ceil(savedViewport.width));
+          savedCanvas.height = Math.max(1, Math.ceil(savedViewport.height));
+          const savedCtx = savedCanvas.getContext('2d', { alpha: false });
+          savedCtx.fillStyle = '#ffffff';
+          savedCtx.fillRect(0, 0, savedCanvas.width, savedCanvas.height);
+          await savedPage.render({
+            canvas: savedCanvas,
+            canvasContext: savedCtx,
+            viewport: savedViewport,
+          }).promise;
+          savedInk = textInkBox(savedCanvas, noteBox, overlayScale);
+        } finally {
+          await savedTask.destroy();
+        }
+
+        if (!previewInk || !savedInk) return { check: false, match: null };
+        const diff = {
+          x: Math.abs(previewInk.x - savedInk.x),
+          y: Math.abs(previewInk.y - savedInk.y),
+          w: Math.abs(previewInk.w - savedInk.w),
+          h: Math.abs(previewInk.h - savedInk.h),
+        };
+        return {
+          check:
+            previewInk.w > 20 &&
+            previewInk.h > 8 &&
+            diff.w <= Math.max(6, previewInk.w * 0.08) &&
+            diff.h <= Math.max(4, previewInk.h * 0.08) &&
+            diff.x <= 6 &&
+            diff.y <= 6,
+          match: {
+            zoom: +pageEntry.vp.scale.toFixed(3),
+            previewW: +previewInk.w.toFixed(1),
+            previewH: +previewInk.h.toFixed(1),
+            savedW: +savedInk.w.toFixed(1),
+            savedH: +savedInk.h.toFixed(1),
+            diff: {
+              x: +diff.x.toFixed(1),
+              y: +diff.y.toFixed(1),
+              w: +diff.w.toFixed(1),
+              h: +diff.h.toFixed(1),
+            },
+          },
+        };
+      };
+
+      const previews = [];
+      for (const zoom of [1.5, 2]) {
+        await setScale(tab, zoom);
+        entry = await waitForScale(zoom);
+        previews.push(await compareTextPreview(entry));
+      }
+      // Steps 6 and 7 assume the originally pinned 1.5x zoom; restore it so
+      // their pointer geometry and save/reopen scans stay unchanged.
+      await setScale(tab, 1.5);
+      entry = await waitForScale(1.5);
+
+      const [first, second] = previews;
+      const zoomRatio =
+        first.match && second.match ? second.match.previewW / first.match.previewW : 0;
+      const trackedZoomRatio =
+        Boolean(first.match && second.match) &&
+        Math.abs(first.match.zoom - 1.5) < 0.01 &&
+        Math.abs(second.match.zoom - 2) < 0.01 &&
+        zoomRatio > (2 / 1.5) * 0.9 &&
+        zoomRatio < (2 / 1.5) * 1.1;
+      textPreviewCheck =
+        previews.length === 2 && previews.every((preview) => preview.check) && trackedZoomRatio;
+      textPreviewMatches = previews.map((preview) => preview.match);
+    }
+
+    // 6. Select, move, and resize the text note.
+    document.querySelector('[data-tool="select"]').click();
+    await wait(100);
+    entry = tab.pageEls.get(tab.pageOrder[0]);
+    pageRect = entry.div.getBoundingClientRect();
+    let textMoveCheck = false;
+    let textResizeCheck = false;
+    if (textAnn) {
+      const boxBefore = viewportRect(entry.vp, textAnn.rect);
+      const center = abs(boxBefore.x + boxBefore.w / 2, boxBefore.y + boxBefore.h / 2);
+      tap(center.x, center.y);
+      await wait(80);
+      const selected = tab.selected === textAnn.id;
+      const pxBefore = viewportRect(entry.vp, textAnn.rect);
+      gesture(center.x, center.y, center.x + 60, center.y + 35, window, 6);
+      await wait(100);
+      const pxMoved = viewportRect(entry.vp, textAnn.rect);
+      textMoveCheck =
+        selected &&
+        Math.abs(pxMoved.x - pxBefore.x - 60) < 1.5 &&
+        Math.abs(pxMoved.y - pxBefore.y - 35) < 1.5 &&
+        tab.history.entries[tab.history.index].label === 'Move annotation';
+
+      const boundsBefore = annotationBounds(textAnn);
+      const textPxBefore = viewportRect(entry.vp, boundsBefore);
+      const se = selectionHandles(textAnn, entry.vp).find((handle) => handle.mode === 'se');
+      const seAbs = abs(se.x, se.y);
+      const fontBefore = textAnn.fontSize;
+      gesture(seAbs.x, seAbs.y, seAbs.x + 80, seAbs.y + 50, window, 6);
+      await wait(100);
+      const textPxAfter = viewportRect(entry.vp, annotationBounds(textAnn));
+      textResizeCheck =
+        textPxAfter.w > textPxBefore.w + 50 &&
+        textPxAfter.h > textPxBefore.h + 30 &&
+        textAnn.fontSize > fontBefore &&
+        tab.history.entries[tab.history.index].label === 'Resize annotation';
+      verdict.textResized = {
+        beforeW: Math.round(textPxBefore.w),
+        beforeH: Math.round(textPxBefore.h),
+        afterW: Math.round(textPxAfter.w),
+        afterH: Math.round(textPxAfter.h),
+        fontSize: textAnn.fontSize,
+      };
+    }
+
+    // 7. Save through the toolbar, reopen the written file from disk, and
+    // verify the baked annotations keep their color, font, and geometry.
+    let saveReopenCheck = false;
+    let saveReopen = null;
+    if (textAnn && inkAnn && savePath) {
+      const isInkGreen = (r, g, b, a) => a > 30 && g > 110 && g > r + 40 && g > b + 20;
+      const isTextPurple = (r, g, b, a) => a > 25 && b > 170 && b > r + 50 && r > g + 20;
+      const scanCanvas = (canvas, box, match, target) => {
+        if (!canvas || !box || !canvas.getContext) return null;
+        const css = canvas.getBoundingClientRect();
+        if (!css.width || !css.height) return null;
+        const sx = canvas.width / css.width;
+        const sy = canvas.height / css.height;
+        const pad = 10;
+        const left = Math.max(0, Math.floor((box.x - pad) * sx));
+        const top = Math.max(0, Math.floor((box.y - pad) * sy));
+        const right = Math.min(canvas.width, Math.ceil((box.x + box.w + pad) * sx));
+        const bottom = Math.min(canvas.height, Math.ceil((box.y + box.h + pad) * sy));
+        const w = right - left;
+        const h = bottom - top;
+        if (w < 4 || h < 4) return null;
+        const pixels = canvas.getContext('2d').getImageData(left, top, w, h).data;
+        let minX = w;
+        let minY = h;
+        let maxX = -1;
+        let maxY = -1;
+        let count = 0;
+        let exact = 0;
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = pixels[i];
+            const g = pixels[i + 1];
+            const b = pixels[i + 2];
+            if (!match(r, g, b, pixels[i + 3])) continue;
+            count += 1;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            if (
+              Math.abs(r - target[0]) <= 24 &&
+              Math.abs(g - target[1]) <= 24 &&
+              Math.abs(b - target[2]) <= 24
+            ) {
+              exact += 1;
+            }
+          }
+        }
+        if (!count) return null;
+        return {
+          x: (left + minX) / sx,
+          y: (top + minY) / sy,
+          w: (maxX - minX + 1) / sx,
+          h: (maxY - minY + 1) / sy,
+          count,
+          exact,
+        };
+      };
+      const boxDelta = (a, b) => ({
+        x: Math.abs(a.x - b.x),
+        y: Math.abs(a.y - b.y),
+        w: Math.abs(a.w - b.w),
+        h: Math.abs(a.h - b.h),
+      });
+
+      tab.selected = null;
+      paintAnnotations(tab, tab.pageOrder[0]);
+      const overlay = entry.div.querySelector('.anno-layer');
+      const inkOverlay = scanCanvas(
+        overlay,
+        viewportRect(entry.vp, annotationBounds(inkAnn)),
+        isInkGreen,
+        [16, 185, 129]
+      );
+      const textOverlay = scanCanvas(
+        overlay,
+        viewportRect(entry.vp, textAnn.rect),
+        isTextPurple,
+        [139, 92, 246]
+      );
+
+      tab.filePath = savePath;
+      tab.fileName = 'smoke-save-reopen.pdf';
+      el['btn-save'].click();
+      let saveMessage = '';
+      for (let i = 0; i < 120; i += 1) {
+        await wait(100);
+        saveMessage = el['status-msg'].textContent;
+        if (saveMessage === 'Saved' && !tab.dirty && tab.annotations.length === 0) break;
+      }
+      const saved = saveMessage === 'Saved' && !tab.dirty && tab.annotations.length === 0;
+
+      const onDisk = await window.omnipdf.openPath(savePath);
+      if (onDisk) await openBytes(tab, onDisk.bytes, onDisk.name, onDisk.path);
+      await renderPage(tab, tab.pageOrder[0]);
+      let reopenedEntry = tab.pageEls.get(tab.pageOrder[0]);
+      for (let i = 0; i < 120; i += 1) {
+        reopenedEntry = tab.pageEls.get(tab.pageOrder[0]);
+        if (reopenedEntry && reopenedEntry.vp && reopenedEntry.rendered) break;
+        await wait(100);
+      }
+
+      let inkSaved = null;
+      let textSaved = null;
+      let fontFamily = '';
+      let serifFont = false;
+      let overlayPixels = -1;
+      if (reopenedEntry && reopenedEntry.vp) {
+        const pageCanvas = reopenedEntry.div.querySelector('.page-canvas');
+        inkSaved = scanCanvas(
+          pageCanvas,
+          viewportRect(reopenedEntry.vp, annotationBounds(inkAnn)),
+          isInkGreen,
+          [16, 185, 129]
+        );
+        textSaved = scanCanvas(
+          pageCanvas,
+          viewportRect(reopenedEntry.vp, textAnn.rect),
+          isTextPurple,
+          [139, 92, 246]
+        );
+        const reopenedOverlay = reopenedEntry.div.querySelector('.anno-layer');
+        const overlayData = reopenedOverlay
+          .getContext('2d')
+          .getImageData(0, 0, reopenedOverlay.width, reopenedOverlay.height).data;
+        overlayPixels = 0;
+        for (let i = 3; i < overlayData.length; i += 4) {
+          if (overlayData[i] > 10) overlayPixels += 1;
+        }
+        const content = await (await tab.pdf.getPage(1)).getTextContent();
+        const item = content.items.find((it) => it.str && it.str.includes('Violet serif 22'));
+        const style = item ? content.styles[item.fontName] : null;
+        fontFamily = style && style.fontFamily ? String(style.fontFamily) : '';
+        serifFont = /serif/i.test(fontFamily) && !/sans/i.test(fontFamily);
+      }
+
+      const inkDelta = inkOverlay && inkSaved ? boxDelta(inkOverlay, inkSaved) : null;
+      const textDelta = textOverlay && textSaved ? boxDelta(textOverlay, textSaved) : null;
+      const colorCheck = Boolean(
+        inkSaved && inkSaved.exact > 100 && textSaved && textSaved.exact > 50
+      );
+      const geometryCheck = Boolean(
+        inkDelta &&
+          textDelta &&
+          inkDelta.x <= 12 &&
+          inkDelta.y <= 12 &&
+          inkDelta.w <= 12 &&
+          inkDelta.h <= 12 &&
+          textDelta.x <= 12 &&
+          textDelta.y <= 15 &&
+          textDelta.w <= 15 &&
+          textDelta.h <= 12
+      );
+      saveReopenCheck = saved && colorCheck && serifFont && geometryCheck && overlayPixels === 0;
+      saveReopen = {
+        saved,
+        saveMessage,
+        inkExact: inkSaved ? inkSaved.exact : 0,
+        textExact: textSaved ? textSaved.exact : 0,
+        fontFamily,
+        serifFont,
+        overlayPixels,
+        inkDelta,
+        textDelta,
+        preview: inkOverlay && textOverlay ? { ink: inkOverlay, text: textOverlay } : null,
+        reopened: inkSaved && textSaved ? { ink: inkSaved, text: textSaved } : null,
+      };
+      try {
+        await window.omnipdf.removeRecent(savePath);
+      } catch {
+        /* recents are a convenience */
+      }
+    }
+
+    verdict = {
+      ...verdict,
+      ok:
+        popoverCheck &&
+        popoverToggleCheck &&
+        inkDrawCheck &&
+        inkMoveCheck &&
+        inkResizeCheck &&
+        textCreateCheck &&
+        textMoveCheck &&
+        textResizeCheck &&
+        textPreviewCheck &&
+        saveReopenCheck,
+      popoverCheck,
+      drawPopoverCheck,
+      textPopoverCheck,
+      popoverCloseCheck,
+      popoverToggleCheck,
+      inkStyleCheck,
+      textStyleCheck,
+      inkDrawCheck,
+      inkMoveCheck,
+      inkResizeCheck,
+      textCreateCheck,
+      textMoveCheck,
+      textResizeCheck,
+      textPreviewCheck,
+      textPreviewMatches,
+      saveReopenCheck,
+      saveReopen,
+      inkPoints: inkAnn ? inkAnn.points.length : 0,
+      textFont: textAnn ? textAnn.font : '',
+      textColor: textAnn ? textAnn.textColor : '',
+      textFontSizeAfterResize: textAnn ? textAnn.fontSize : 0,
+      textDialogOpened,
+    };
+  } finally {
+    try {
+      if (el['dlg-text'] && el['dlg-text'].open) {
+        el['dlg-text'].querySelector('button[value="cancel"]').click();
+      }
+    } catch {
+      /* the dialog may already be closed */
+    }
+    if (tab && !tab.closed) {
+      tab.annotations = tab.annotations.filter((ann) => !created.includes(ann.id));
+      tab.selected = null;
+      setDirty(tab, false);
+      resetHistory(tab);
+      for (const pageIdx of tab.pageOrder) paintAnnotations(tab, pageIdx);
+    }
+    ink.color = inkBefore.color;
+    ink.width = inkBefore.width;
+    textStyle.color = textBefore.color;
+    textStyle.font = textBefore.font;
+    textStyle.size = textBefore.size;
+    syncInkControls();
+    syncTextControls();
+    const restore = (key, value) => {
+      try {
+        if (value === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, value);
+      } catch {
+        /* preferences are optional */
+      }
+    };
+    restore(INK_COLOR_KEY, storedBefore.inkColor);
+    restore(INK_WIDTH_KEY, storedBefore.inkWidth);
+    restore(TEXT_COLOR_KEY, storedBefore.textColor);
+    restore(TEXT_FONT_KEY, storedBefore.textFont);
+    restore(TEXT_SIZE_KEY, storedBefore.textSize);
+    showDrawOptions(false);
+    showTextOptions(false);
+    setTool('select');
+  }
+  return verdict;
+}
+
 /* Smoke test hook used by `npm run smoke`. */
-window.__smoke = async (base64, variantBase64) => {
+window.__smoke = async (base64, variantBase64, savePath, positionPath) => {
   try {
     const decode = (value) => {
       const binary = atob(value);
@@ -3729,6 +5706,27 @@ window.__smoke = async (base64, variantBase64) => {
     // later. Catch that rerender while it is still in flight, then commit a
     // second pinch on top of it: applyScale must cancel the older render, so a
     // stale scale can never become the rendered key that the checks below see.
+    // A fast page render can finish on the main thread before a timer poll
+    // runs, which previously made the second pinch miss the in-flight task.
+    // Hold the next render's promise open, delegating cancel() to the real
+    // PDF.js task, so the second pinch always exercises cancellation.
+    const realPageRender = page0.render;
+    const heldRender = Promise.withResolvers();
+    let heldRenderCancelled = false;
+    page0.render = (params) => {
+      // Intercept one render only; later renders go straight to PDF.js.
+      page0.render = realPageRender;
+      const task = realPageRender.call(page0, params);
+      return {
+        promise: heldRender.promise.then(() => task.promise),
+        cancel() {
+          heldRenderCancelled = true;
+          heldRender.resolve();
+          task.cancel();
+        },
+      };
+    };
+
     let firstRenderInFlight = false;
     for (let i = 0; i < 400; i += 1) {
       if (entry.renderTask) {
@@ -3753,6 +5751,10 @@ window.__smoke = async (base64, variantBase64) => {
     // Read this before touchend: committing the second pinch cancels it.
     const secondPinchCancelledRender = Boolean(entry.renderTask);
     el.viewer.dispatchEvent(touchEvent('touchend', [], [secondMoveA, secondMoveB]));
+    // If the commit failed to cancel, release the held render so the page
+    // chain cannot hang; heldRenderCancelled still fails the check below.
+    page0.render = realPageRender;
+    heldRender.resolve();
     const finalPinchScale = first.scale;
     const finalPinchWidth = entry.div.getBoundingClientRect().width;
     const pinchRotation = (((page0.rotate + (first.rotations[idx] || 0)) % 360) + 360) % 360;
@@ -3772,7 +5774,9 @@ window.__smoke = async (base64, variantBase64) => {
     const pinchCheck =
       pinchPreviewTransform.includes('scale(') &&
       pinchPreviewLabel !== `${Math.round(beforePinchScale * 100)}%` &&
+      firstRenderInFlight &&
       secondPinchCancelledRender &&
+      heldRenderCancelled &&
       renderSeqAfterFinal > renderSeqBeforeSecond &&
       Math.abs(finalPinchScale - firstPinchScale) > 0.01 &&
       el.pages.style.transform === '' &&
@@ -3890,6 +5894,41 @@ window.__smoke = async (base64, variantBase64) => {
     const stillFirst = state === first;
     const title = document.title;
 
+    // Restoring a saved position must move the left navigator as well. Force
+    // the thumbnail strip to overflow so the active thumb has to be revealed.
+    const sidebar = document.getElementById('sidebar');
+    const sidebarHeight = sidebar.style.height;
+    sidebar.style.height = '220px';
+    restoreReadingPosition(first, { page: 2, offset: 0.4 });
+    await wait(150);
+    const activeThumb = first.thumbEls.get(first.pageOrder[first.current]);
+    const sidebarBox = sidebar.getBoundingClientRect();
+    const thumbBox = activeThumb ? activeThumb.getBoundingClientRect() : null;
+    const thumbVisible = Boolean(
+      thumbBox && thumbBox.top >= sidebarBox.top - 1.5 && thumbBox.bottom <= sidebarBox.bottom + 1.5
+    );
+    const positionCheck =
+      first.current === 2 &&
+      el['page-input'].value === '3' &&
+      Boolean(activeThumb && activeThumb.classList.contains('is-current')) &&
+      thumbVisible &&
+      sidebar.scrollTop > 0;
+    const position = {
+      page: first.current,
+      label: el['page-input'].value,
+      activeThumb: Boolean(activeThumb && activeThumb.classList.contains('is-current')),
+      thumbVisible,
+      thumbTop: thumbBox ? Math.round(thumbBox.top) : 0,
+      thumbBottom: thumbBox ? Math.round(thumbBox.bottom) : 0,
+      sidebarTop: Math.round(sidebarBox.top),
+      sidebarBottom: Math.round(sidebarBox.bottom),
+      sidebarScrollTop: Math.round(sidebar.scrollTop),
+      positionCheck,
+    };
+    sidebar.style.height = sidebarHeight;
+    restoreReadingPosition(first, { page: 0, offset: 0 });
+    await wait(150);
+
     const tabCheck =
       twoTabsOpen === 2 &&
       secondLabel === 'fixture-second.pdf' &&
@@ -3899,6 +5938,21 @@ window.__smoke = async (base64, variantBase64) => {
       tabsAfterClose === 1 &&
       stillFirst;
 
+    const readingPositionCheck = await smokeReadingPositionCheck(positionPath);
+    // Closing the long document activates the first tab; wait for its rebuild
+    // before the annotation and fullscreen checks use it.
+    for (let i = 0; i < 100; i += 1) {
+      if (
+        state === first &&
+        first.pageEls.size === first.pageOrder.length &&
+        [...first.pageEls.values()].every((entry) => entry.vp)
+      ) {
+        break;
+      }
+      await wait(50);
+    }
+    const annotationEditor = await smokeAnnotationCheck(first, savePath);
+    const fullscreen = await smokeFullscreenCheck(first);
     const layout = await smokeLayoutCheck(bytes, variantBytes);
 
     return {
@@ -3906,10 +5960,16 @@ window.__smoke = async (base64, variantBase64) => {
       ok:
         items.length > 0 &&
         tabCheck &&
+        positionCheck &&
+        readingPositionCheck.ok &&
         featuresCheck &&
         pinchCheck &&
         textLayerCheck &&
+        annotationEditor.ok &&
+        fullscreen.check &&
         layout.ok,
+      annotationEditor,
+      fullscreen,
       layout,
       pages: first.pdf.numPages,
       textItems: items.length,
@@ -3931,6 +5991,7 @@ window.__smoke = async (base64, variantBase64) => {
         recentRendered,
         featuresCheck,
         pinchCheck,
+        annotationEditorCheck: annotationEditor.ok,
       },
       pinch: {
         beforeScale: beforePinchScale,
@@ -3946,6 +6007,7 @@ window.__smoke = async (base64, variantBase64) => {
         pinchStartScale,
         wheelCancelCheck,
         firstRenderInFlight,
+        heldRenderCancelled,
         secondPinchCancelledRender,
         renderSeqBeforeSecond,
         renderSeqAfterFinal,
@@ -3971,6 +6033,8 @@ window.__smoke = async (base64, variantBase64) => {
         staleLeak: liveTextLeak || staleTextLayerLeak,
         textLayerCheck,
       },
+      position,
+      readingPositionCheck,
       tabs: {
         twoTabsOpen,
         secondLabel,

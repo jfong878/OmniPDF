@@ -207,7 +207,12 @@ async function runViewerTextLayerSmoke(fixtureBase64) {
 
 async function readDocument(filePath) {
   const data = await fsp.readFile(filePath);
-  return { path: filePath, name: path.basename(filePath), bytes: data };
+  return {
+    path: filePath,
+    name: path.basename(filePath),
+    bytes: data,
+    position: recent.getPosition(userDir(), filePath),
+  };
 }
 
 function sendMenu(payload) {
@@ -283,6 +288,9 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: false,
       spellcheck: false,
+      // Preload scripts do not receive the app's own arguments; this flag
+      // lets the smoke build expose its real-input test hook only then.
+      additionalArguments: SMOKE ? ['--omnipdf-smoke'] : [],
     },
   });
 
@@ -318,11 +326,80 @@ function createWindow() {
     rendererReady = false;
   });
 
+  // Keep the renderer's fullscreen button in step with F11 and the View menu,
+  // which change the window directly rather than going through the button.
+  const sendFullscreenState = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('window:fullscreen', mainWindow.isFullScreen());
+  };
+  mainWindow.on('enter-full-screen', sendFullscreenState);
+  mainWindow.on('leave-full-screen', sendFullscreenState);
+  mainWindow.webContents.on('did-finish-load', sendFullscreenState);
+
   mainWindow.loadURL(APP_URL);
 
   if (SMOKE) {
+    // CI has no one to notice a hung window: fail with a distinct line when
+    // the renderer never loads or the run never finishes, rather than waiting
+    // for the job timeout. `npm run smoke` turns this into a red step.
+    const smokeStartTimer = setTimeout(() => {
+      process.stdout.write(
+        'SMOKE_ERROR smoke did not start: the renderer did not finish loading within 60 seconds\n'
+      );
+      app.exit(1);
+    }, 60000);
+    const smokeRunTimer = setTimeout(() => {
+      process.stdout.write('SMOKE_ERROR smoke did not finish within 4 minutes\n');
+      app.exit(1);
+    }, 4 * 60 * 1000);
+    mainWindow.webContents.once('did-finish-load', () => clearTimeout(smokeStartTimer));
+    mainWindow.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+      if (isMainFrame === false) return;
+      clearTimeout(smokeStartTimer);
+      process.stdout.write(
+        `SMOKE_ERROR smoke could not start: the app failed to load (${code} ${description}) at ${url}\n`
+      );
+      app.exit(1);
+    });
+    mainWindow.webContents.on('render-process-gone', (_event, details) => {
+      clearTimeout(smokeStartTimer);
+      process.stdout.write(
+        `SMOKE_ERROR smoke did not start: the renderer exited (${(details && details.reason) || 'unknown'})\n`
+      );
+      app.exit(1);
+    });
     mainWindow.webContents.once('did-finish-load', async () => {
+      const smokeFinish = (message, code) => {
+        clearTimeout(smokeStartTimer);
+        clearTimeout(smokeRunTimer);
+        process.stdout.write(message);
+        app.exit(code);
+      };
+      // Save/reopen smoke: the renderer needs a real path on disk. Keep it in
+      // the project's scratch folder and remove it once the run finishes.
+      const savePath = path.join(__dirname, '.e2e', 'smoke-save-reopen.pdf');
+      const positionPath = path.join(__dirname, '.e2e', 'smoke-reading-position.pdf');
+      const cleanupSave = () => {
+        for (const filePath of [savePath, positionPath]) {
+          try {
+            fs.rmSync(filePath, { force: true });
+          } catch {
+            /* ignore */
+          }
+          forgetFile(filePath);
+          try {
+            recent.remove(userDir(), filePath);
+          } catch {
+            /* ignore */
+          }
+        }
+      };
       try {
+        // Fullscreen has to resize a real native window; a hidden window can
+        // stall the transition, so the smoke run shows it without taking focus.
+        mainWindow.showInactive();
+        fs.mkdirSync(path.dirname(savePath), { recursive: true });
+        fs.rmSync(savePath, { force: true });
         const fixture = path.join(__dirname, 'assets', 'fixture.pdf');
         const b64 = fs.readFileSync(fixture).toString('base64');
         // A second PDF with a different first-page size exercises the fit rule
@@ -333,8 +410,13 @@ function createWindow() {
         variant.addPage([612, 792]);
         variant.addPage([612, 792]);
         const variantB64 = Buffer.from(await variant.save()).toString('base64');
+        // A long document gives the reading-position/thumbnail regression
+        // enough pages for the left navigator to overflow.
+        const longDoc = await PDFDocument.create();
+        for (let i = 0; i < 60; i += 1) longDoc.addPage([612, 792]);
+        fs.writeFileSync(positionPath, await longDoc.save());
         const result = await mainWindow.webContents.executeJavaScript(
-          `window.__smoke(${JSON.stringify(b64)}, ${JSON.stringify(variantB64)})`
+          `window.__smoke(${JSON.stringify(b64)}, ${JSON.stringify(variantB64)}, ${JSON.stringify(savePath)}, ${JSON.stringify(positionPath)})`
         );
         let textLayerViewer;
         try {
@@ -344,11 +426,14 @@ function createWindow() {
         }
         result.textLayerViewer = textLayerViewer;
         result.ok = Boolean(result.ok && textLayerViewer && textLayerViewer.ok);
-        process.stdout.write(`SMOKE_RESULT ${JSON.stringify(result)}\n`);
-        app.exit(result && result.ok ? 0 : 1);
+        cleanupSave();
+        smokeFinish(
+          `SMOKE_RESULT ${JSON.stringify(result)}\n`,
+          result && result.ok ? 0 : 1
+        );
       } catch (error) {
-        process.stdout.write(`SMOKE_ERROR ${(error && error.stack) || error}\n`);
-        app.exit(1);
+        cleanupSave();
+        smokeFinish(`SMOKE_ERROR ${(error && error.stack) || error}\n`, 1);
       }
     });
   }
@@ -534,6 +619,30 @@ ipcMain.handle('update:check', () => updater.check({ interactive: true }));
 ipcMain.handle('update:download', () => updater.download());
 ipcMain.handle('update:install', () => updater.install());
 
+ipcMain.handle('window:toggleFullscreen', (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || win.isDestroyed()) return false;
+  const next = !win.isFullScreen();
+  win.setFullScreen(next);
+  return next;
+});
+
+if (SMOKE) {
+  // Smoke-only: inject a real key through Chromium's input pipeline so tests
+  // can prove native behaviors such as Escape closing a modal dialog.
+  ipcMain.handle('smoke:key', (event, key) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return false;
+    const keyCode = typeof key === 'string' && key ? key : 'Escape';
+    // A closed modal dialog can leave the page without focus; the injected
+    // key still needs a focused webContents to reach the document handlers.
+    if (!win.webContents.isFocused()) win.webContents.focus();
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode });
+    return true;
+  });
+}
+
 ipcMain.handle('print:document', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win) return { success: false, failureReason: 'No window to print' };
@@ -550,6 +659,19 @@ ipcMain.handle('recent:clear', () => {
   recent.clear(userDir());
   buildMenu();
   return [];
+});
+ipcMain.handle('recent:remove', (_event, filePath) => {
+  recent.remove(userDir(), filePath);
+  buildMenu();
+  return recent.list(userDir());
+});
+ipcMain.handle('recent:position', (_event, payload) => {
+  if (!payload || typeof payload.path !== 'string') return null;
+  try {
+    return recent.setPosition(userDir(), payload.path, payload);
+  } catch {
+    return null;
+  }
 });
 
 ipcMain.handle('cert:info', () => {

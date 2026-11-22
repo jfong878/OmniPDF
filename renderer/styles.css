@@ -68,6 +68,221 @@ textarea {
   min-width: 160px;
 }
 
+/* Keep every annotation tool visible when the window is narrow: the group
+   wraps to its own row instead of being squeezed and clipped. */
+#tool-group {
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+/* Freehand draw: inline color and boldness picker under the Draw button. */
+.draw-slot,
+.text-slot {
+  position: relative;
+  display: flex;
+}
+
+.tool[data-tool="ink"] {
+  position: relative;
+  padding-right: 21px;
+}
+
+.tool[data-tool="text"] {
+  position: relative;
+  padding-right: 21px;
+}
+
+.tool[data-tool="ink"]::after,
+.tool[data-tool="text"]::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  margin-top: -3.5px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+}
+
+.tool[data-tool="ink"]::after {
+  background: var(--ink-color, #e0453e);
+}
+
+.tool[data-tool="text"]::after {
+  background: var(--text-color, #111827);
+}
+
+.draw-options {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 90;
+  width: 318px;
+  padding: 12px 13px 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+}
+
+.draw-options[hidden] {
+  display: none;
+}
+
+.draw-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+
+.draw-label {
+  flex: 0 0 54px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.ink-colors {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ink-color {
+  position: relative;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  background: var(--swatch);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.ink-color:hover {
+  transform: scale(1.14);
+}
+
+.ink-color.is-active {
+  border-color: #fff;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.ink-color:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+.ink-custom {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: conic-gradient(from 90deg, #ef4444, #f59e0b, #22c55e, #06b6d4, #3b82f6, #a855f7, #ef4444);
+}
+
+.ink-custom input {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.ink-widths {
+  display: flex;
+  flex: 1;
+  gap: 5px;
+}
+
+.ink-widths button {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 2px 4px;
+  background: var(--panel-2);
+  border-color: var(--line);
+}
+
+.ink-widths button:hover {
+  background: #2b313a;
+}
+
+.ink-widths button.is-active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+}
+
+.ink-width-line {
+  display: block;
+  width: 24px;
+  max-height: 8px;
+  border-radius: 99px;
+  background: var(--ink-color);
+}
+
+.ink-widths em {
+  font-style: normal;
+  font-size: 9.5px;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.ink-widths button.is-active em {
+  color: #eaf1ff;
+}
+
+.ink-preview {
+  height: 38px;
+  margin-top: 2px;
+  overflow: hidden;
+  border-radius: 7px;
+  background: #fff;
+}
+
+.ink-preview canvas {
+  display: block;
+  width: 100%;
+  height: 38px;
+}
+
+.draw-tip {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.draw-tip kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #14161a;
+  color: var(--text);
+  font: 10px/1.2 "Segoe UI", sans-serif;
+}
+
+.text-fonts button,
+.text-sizes button {
+  padding: 7px 2px;
+  font-size: 11px;
+}
+
+.text-preview {
+  background: #fff;
+}
+
 button {
   background: var(--panel-2);
   border: 1px solid var(--line);
@@ -338,6 +553,19 @@ main {
 
 #pages.is-pinching {
   will-change: transform;
+}
+
+/* Fullscreen is a reading mode: the page gets the whole window and the app
+   chrome is out of the way. */
+body.is-fullscreen main {
+  grid-template-columns: 1fr;
+}
+
+body.is-fullscreen #toolbar,
+body.is-fullscreen #tabbar,
+body.is-fullscreen #sidebar,
+body.is-fullscreen #statusbar {
+  display: none;
 }
 
 .page {
@@ -612,6 +840,12 @@ body.placing-signature .anno-layer {
   gap: 3px;
 }
 
+.recent-row {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+}
+
 .recent-item {
   display: block;
   width: 100%;
@@ -619,6 +853,26 @@ body.placing-signature .anno-layer {
   text-align: left;
   background: var(--panel-2);
   border-color: var(--line);
+}
+
+.recent-row .recent-item {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.recent-remove {
+  flex: 0 0 auto;
+  padding: 0 9px;
+  background: var(--panel-2);
+  border-color: var(--line);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.recent-remove:hover {
+  color: var(--text);
 }
 
 .recent-name,

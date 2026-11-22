@@ -48,12 +48,86 @@
         <button id="btn-actual" title="Actual size (Ctrl+1)">100%</button>
       </div>
 
+      <div class="group">
+        <button id="btn-fullscreen" title="Enter full screen (F11)" aria-pressed="false">Full screen</button>
+      </div>
+
       <div class="group" id="tool-group">
         <button class="tool is-active" data-tool="select" title="Select and fill forms">Select</button>
         <button class="tool" data-tool="highlight" title="Highlight text">Highlight</button>
         <button class="tool" data-tool="box" title="Draw a box">Box</button>
-        <button class="tool" data-tool="ink" title="Freehand draw">Draw</button>
-        <button class="tool" data-tool="text" title="Add a text note">Text</button>
+        <div class="draw-slot">
+          <button class="tool" data-tool="ink" title="Freehand draw — choose color and boldness (P)" aria-expanded="false">Draw</button>
+          <div id="draw-options" class="draw-options" hidden role="group" aria-label="Draw color and boldness">
+            <div class="draw-row">
+              <span class="draw-label">Color</span>
+              <div id="ink-colors" class="ink-colors">
+                <button type="button" class="ink-color" data-color="#111827" style="--swatch: #111827" title="Black" aria-label="Black"></button>
+                <button type="button" class="ink-color is-active" data-color="#e0453e" style="--swatch: #e0453e" title="Red" aria-label="Red"></button>
+                <button type="button" class="ink-color" data-color="#f59e0b" style="--swatch: #f59e0b" title="Orange" aria-label="Orange"></button>
+                <button type="button" class="ink-color" data-color="#10b981" style="--swatch: #10b981" title="Green" aria-label="Green"></button>
+                <button type="button" class="ink-color" data-color="#3b82f6" style="--swatch: #3b82f6" title="Blue" aria-label="Blue"></button>
+                <button type="button" class="ink-color" data-color="#8b5cf6" style="--swatch: #8b5cf6" title="Purple" aria-label="Purple"></button>
+                <button type="button" class="ink-color" data-color="#ec4899" style="--swatch: #ec4899" title="Pink" aria-label="Pink"></button>
+                <label class="ink-color ink-custom" title="Custom color">
+                  <input id="ink-color-custom" type="color" value="#e0453e" aria-label="Custom draw color" />
+                </label>
+              </div>
+            </div>
+            <div class="draw-row">
+              <span class="draw-label">Boldness</span>
+              <div id="ink-widths" class="ink-widths">
+                <button type="button" data-width="1.5" title="Fine — 1.5 pt" aria-label="Fine, 1.5 points"><span class="ink-width-line" style="height: 1.5px"></span><em>Fine</em></button>
+                <button type="button" data-width="2.5" title="Medium — 2.5 pt" aria-label="Medium, 2.5 points"><span class="ink-width-line" style="height: 2.5px"></span><em>Medium</em></button>
+                <button type="button" data-width="4" title="Bold — 4 pt" aria-label="Bold, 4 points"><span class="ink-width-line" style="height: 4px"></span><em>Bold</em></button>
+                <button type="button" data-width="7" title="Heavy — 7 pt" aria-label="Heavy, 7 points"><span class="ink-width-line" style="height: 7px"></span><em>Heavy</em></button>
+              </div>
+            </div>
+            <div class="ink-preview"><canvas id="ink-preview" width="580" height="72" aria-label="Draw line preview"></canvas></div>
+            <p class="draw-tip">Pick a color and boldness, then draw on the page. <kbd>[</kbd> <kbd>]</kbd> change boldness.</p>
+          </div>
+        </div>
+        <div class="text-slot">
+          <button class="tool" data-tool="text" title="Add a text note — choose color, font, and size" aria-expanded="false">Text</button>
+          <div id="text-options" class="draw-options text-options" hidden role="group" aria-label="Text color, font, and size">
+            <div class="draw-row">
+              <span class="draw-label">Color</span>
+              <div id="text-colors" class="ink-colors">
+                <button type="button" class="ink-color" data-text-color="#111827" style="--swatch: #111827" title="Black" aria-label="Black"></button>
+                <button type="button" class="ink-color" data-text-color="#e0453e" style="--swatch: #e0453e" title="Red" aria-label="Red"></button>
+                <button type="button" class="ink-color" data-text-color="#f59e0b" style="--swatch: #f59e0b" title="Orange" aria-label="Orange"></button>
+                <button type="button" class="ink-color" data-text-color="#10b981" style="--swatch: #10b981" title="Green" aria-label="Green"></button>
+                <button type="button" class="ink-color" data-text-color="#3b82f6" style="--swatch: #3b82f6" title="Blue" aria-label="Blue"></button>
+                <button type="button" class="ink-color" data-text-color="#8b5cf6" style="--swatch: #8b5cf6" title="Purple" aria-label="Purple"></button>
+                <button type="button" class="ink-color" data-text-color="#ec4899" style="--swatch: #ec4899" title="Pink" aria-label="Pink"></button>
+                <label class="ink-color ink-custom" title="Custom color">
+                  <input id="text-color-custom" type="color" value="#111827" aria-label="Custom text color" />
+                </label>
+              </div>
+            </div>
+            <div class="draw-row">
+              <span class="draw-label">Font</span>
+              <div id="text-fonts" class="ink-widths text-fonts">
+                <button type="button" data-font="sans" title="Sans serif">Sans</button>
+                <button type="button" data-font="bold" title="Bold sans serif">Bold</button>
+                <button type="button" data-font="serif" title="Serif">Serif</button>
+                <button type="button" data-font="mono" title="Monospace">Mono</button>
+              </div>
+            </div>
+            <div class="draw-row">
+              <span class="draw-label">Size</span>
+              <div id="text-sizes" class="ink-widths text-sizes">
+                <button type="button" data-size="10">10</button>
+                <button type="button" data-size="12">12</button>
+                <button type="button" data-size="16">16</button>
+                <button type="button" data-size="22">22</button>
+                <button type="button" data-size="28">28</button>
+              </div>
+            </div>
+            <div class="ink-preview text-preview"><canvas id="text-preview" width="580" height="72" aria-label="Text style preview"></canvas></div>
+            <p class="draw-tip">Drag on the page to place a note. Use Select to move it or drag a corner to resize.</p>
+          </div>
+        </div>
         <button class="tool" data-tool="erase" title="Erase an annotation">Erase</button>
       </div>
 
