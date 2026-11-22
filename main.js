@@ -76,6 +76,108 @@ function userDir() {
   return app.getPath('userData');
 }
 
+const JUMPLIST_CATEGORY = 'Recent Documents';
+let lastJumpListKey = '';
+let lastJumpListCheck = 0;
+
+/**
+ * The document path behind an item the user removed from the Jump List.
+ * Current entries are shell links, whose quoted path arrives in `args`; older
+ * builds used file destinations, whose path is reported directly.
+ */
+function removedTarget(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (item.type !== 'task' && typeof item.path === 'string' && item.path) return item.path;
+  const args = typeof item.args === 'string' ? item.args.trim() : '';
+  if (args) {
+    const quoted = args.match(/"([^"]+)"/);
+    const candidate = quoted ? quoted[1] : args.replace(/^"|"$/g, '');
+    if (path.extname(candidate).toLowerCase() === '.pdf') return candidate;
+  }
+  if (typeof item.description === 'string') {
+    if (path.extname(item.description).toLowerCase() === '.pdf') return item.description;
+  }
+  return '';
+}
+
+/**
+ * Mirror the in-app recent-document history into the Windows Jump List.
+ * Both lists are backed by recent.json, so a file removed in either place
+ * (in the app or by right-clicking the taskbar icon) disappears from both,
+ * together with its saved reading position. Only OmniPDF's own Jump List is
+ * touched; the machine-wide recent-documents list is left alone.
+ */
+function syncJumpList() {
+  // A Jump List needs the installed file-type registration. An unpackaged run
+  // would only produce the expected "missing file type registration" warning,
+  // so leave the OS list alone until the app is packaged.
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+
+  let removed = [];
+  try {
+    removed = app.getJumpListSettings().removedItems || [];
+  } catch {
+    removed = [];
+  }
+
+  let pruned = false;
+  for (const item of removed) {
+    const target = removedTarget(item);
+    if (!target) continue;
+    const before = recent.load(userDir()).length;
+    recent.remove(userDir(), target);
+    if (recent.load(userDir()).length < before) pruned = true;
+  }
+
+  const entries = recent.list(userDir());
+
+  // A file destination is rejected (fileTypeRegistrationError) unless Windows
+  // considers the app a registered handler for the type. Shell links to the
+  // app itself carry the same document, stay removable from the taskbar, and
+  // do not require that registration.
+  const items = entries.map((entry) => ({
+    type: 'task',
+    title: entry.name,
+    program: process.execPath,
+    args: `"${entry.path}"`,
+    iconPath: process.execPath,
+    iconIndex: 0,
+    description: entry.name,
+  }));
+  const key = entries.map((entry) => entry.path.toLowerCase()).join('\n');
+  // Rebuild only when the list changed. Removed items still need one commit,
+  // otherwise Windows keeps reporting them on every launch.
+  if (!pruned && !removed.length && key === lastJumpListKey) return;
+
+  let status = 'error';
+  try {
+    // Commit an empty list rather than passing null: null restores the
+    // Windows-managed Recent category, which can still hold stale entries
+    // from older builds and then no longer match the in-app history. This is
+    // the only cleanup: app.clearRecentDocuments() would wipe the user's
+    // machine-wide recent-documents list, not just OmniPDF's entries, so it
+    // must never be called from here.
+    status = app.setJumpList(
+      items.length ? [{ type: 'custom', name: JUMPLIST_CATEGORY, items }] : []
+    );
+  } catch (error) {
+    status = (error && error.message) || 'error';
+  }
+
+  if (status === 'ok') {
+    // Only a committed list counts as synced: a failed call must be retried
+    // the next time the history changes.
+    lastJumpListKey = key;
+  } else {
+    console.warn(`[OmniPDF] Could not update the Jump List (${status}); will retry`);
+  }
+
+  if (pruned) {
+    buildMenu();
+    sendMenu({ action: 'recentChanged' });
+  }
+}
+
 // GPU crashes can leave the window black. Keep an append-only breadcrumb in
 // userData so a later black screen can be tied to a process exit.
 function recordGpuExit(details) {
@@ -224,6 +326,7 @@ function sendMenu(payload) {
 function rememberFile(filePath) {
   try {
     recent.add(userDir(), filePath);
+    syncJumpList();
     buildMenu();
   } catch {
     /* recents are a convenience; never fail an open or save over them */
@@ -233,6 +336,7 @@ function rememberFile(filePath) {
 function forgetFile(filePath) {
   try {
     recent.remove(userDir(), filePath);
+    syncJumpList();
     buildMenu();
   } catch {
     /* ignore */
@@ -242,6 +346,7 @@ function forgetFile(filePath) {
 function clearRecentFromMenu() {
   try {
     recent.clear(userDir());
+    syncJumpList();
   } finally {
     buildMenu();
     sendMenu({ action: 'recentCleared' });
@@ -567,6 +672,16 @@ if (!gotLock) {
     }
     queueOpenPaths(extractPdfPaths(argv));
   });
+
+  // Pick up files the user removed from the taskbar Jump List while the app
+  // is open, so the in-app history drops them as well.
+  app.on('browser-window-focus', () => {
+    if (process.platform !== 'win32') return;
+    const now = Date.now();
+    if (now - lastJumpListCheck < 1000) return;
+    lastJumpListCheck = now;
+    syncJumpList();
+  });
 }
 
 if (gotLock) {
@@ -589,6 +704,7 @@ if (gotLock) {
     });
     updater.setup();
     buildMenu();
+    syncJumpList();
     createWindow();
     if (process.argv.includes('--update-e2e')) updater.runE2E();
 
@@ -654,14 +770,20 @@ ipcMain.handle('print:document', (event) => {
   });
 });
 
-ipcMain.handle('recent:list', () => recent.list(userDir()));
+ipcMain.handle('recent:list', () => {
+  // Looking at the history is also when taskbar removals become visible.
+  syncJumpList();
+  return recent.list(userDir());
+});
 ipcMain.handle('recent:clear', () => {
   recent.clear(userDir());
+  syncJumpList();
   buildMenu();
   return [];
 });
 ipcMain.handle('recent:remove', (_event, filePath) => {
   recent.remove(userDir(), filePath);
+  syncJumpList();
   buildMenu();
   return recent.list(userDir());
 });
