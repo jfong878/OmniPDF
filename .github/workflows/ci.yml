@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run core tests
+        run: npm run selftest
+
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 12
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The smoke run needs Electron's downloaded Windows executable. Fail here
+      # with an explicit message instead of a cryptic launch error later if the
+      # install skipped the binary.
+      - name: Verify Electron binary
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const binary = require("electron");
+            if (!binary || !fs.existsSync(binary)) {
+              console.error("Electron binary missing: " + binary);
+              process.exit(1);
+            }
+            console.log("Electron binary: " + binary);
+          '
+
+      # The smoke harness fails itself with SMOKE_ERROR when the renderer never
+      # loads or the run does not finish; the step timeout is the outer guard.
+      - name: Run UI smoke tests
+        run: npm run smoke
+        timeout-minutes: 6
