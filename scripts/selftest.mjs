@@ -2,9 +2,10 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
-const { PDFDocument } = require('pdf-lib');
+const { PDFDocument, PDFName, PDFDict, PDFArray } = require('pdf-lib');
 const { saveWithEdits, extractPages } = require('../src/core/edit');
 const { ensureSigner, signPdf } = require('../src/core/sign');
 const signatures = require('../src/main/signatures');
@@ -29,6 +30,38 @@ if (!fs.existsSync(fixture)) {
   process.exit(1);
 }
 const source = fs.readFileSync(fixture);
+
+const near = (a, b, tolerance = 1e-6) => Math.abs(a - b) <= tolerance;
+
+function readPageContent(doc, page) {
+  const contents = page.node.Contents();
+  const refs = contents instanceof PDFArray ? contents.asArray() : contents ? [contents] : [];
+  let content = '';
+  for (const ref of refs) {
+    const stream = doc.context.lookup(ref);
+    const raw = typeof stream.getContents === 'function' ? stream.getContents() : stream.contents;
+    let buffer = Buffer.from(raw || []);
+    try {
+      buffer = zlib.inflateSync(buffer);
+    } catch {
+      /* stream may be uncompressed */
+    }
+    content += buffer.toString('latin1');
+  }
+  return content;
+}
+
+function pageFonts(doc, page) {
+  const resources = page.node.Resources();
+  const fontDict = resources.lookup(PDFName.of('Font'), PDFDict);
+  const fonts = [];
+  if (!fontDict) return fonts;
+  for (const [key, ref] of fontDict.entries()) {
+    const font = doc.context.lookup(ref);
+    fonts.push({ key: key.asString(), base: String(font.get(PDFName.of('BaseFont')) || '') });
+  }
+  return fonts;
+}
 
 console.log('\n[1] baseline');
 {
@@ -58,6 +91,129 @@ console.log('\n[2] form fill + annotations + rotation');
   check('text field value written', field && field.getText() === 'Ada Lovelace', field ? field.getText() : 'missing');
   const box = doc.getForm().getFieldMaybe('applicant.agree');
   check('checkbox checked', Boolean(box && box.isChecked()));
+}
+
+console.log('\n[2b] annotation save/reopen (green ink geometry + purple serif text)');
+{
+  const base = await PDFDocument.create();
+  base.addPage([612, 792]);
+  const blank = Buffer.from(await base.save());
+
+  const inkPoints = [
+    [96, 512],
+    [180, 498],
+    [284, 470],
+    [398, 520],
+    [486, 604],
+  ];
+  const inkWidth = 7;
+  const text = 'Violet serif 22';
+  const fontSize = 40.865;
+  const textRect = { x: 88, y: 260, w: 250.019, h: 56 };
+  const { bytes, errors } = await saveWithEdits(blank, {
+    annotations: [
+      { page: 0, type: 'ink', color: '#10b981', width: inkWidth, points: inkPoints },
+      {
+        page: 0,
+        type: 'text',
+        textColor: '#8b5cf6',
+        font: 'serif',
+        fontSize,
+        rect: textRect,
+        text,
+      },
+    ],
+    pageOps: { rotations: {} },
+  });
+  check('no annotation export errors', errors.length === 0, errors.join('; '));
+
+  const reopened = await PDFDocument.load(bytes);
+  check('reopened PDF has one page', reopened.getPageCount() === 1, String(reopened.getPageCount()));
+  const page = reopened.getPage(0);
+  const content = readPageContent(reopened, page);
+  const blocks = [...content.matchAll(/\bq\b([\s\S]*?)\bQ\b/g)].map((match) => match[1]);
+  const GREEN = [0.06274509803921569, 0.7254901960784313, 0.5058823529411764];
+  const PURPLE = [0.5450980392156862, 0.3607843137254902, 0.9647058823529412];
+  const greenRg = GREEN.join(' ');
+  const inkBlocks = blocks.filter((block) => block.includes(greenRg));
+  const segments = inkBlocks.map((block) => {
+    const points = [
+      ...block.matchAll(/(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(m|l)\b/g),
+    ].map((match) => [Number(match[1]), Number(match[2])]);
+    return [points[0], points[points.length - 1]];
+  });
+  const inkWidthRe = new RegExp(`\\b${inkWidth}\\s+w\\b`);
+  check(
+    'green ink stroke color exported',
+    inkBlocks.length === inkPoints.length - 1,
+    `blocks=${inkBlocks.length}`
+  );
+  check(
+    `green ink ${inkWidth} pt width exported`,
+    inkBlocks.length > 0 && inkBlocks.every((block) => inkWidthRe.test(block))
+  );
+  check(
+    'green ink geometry preserved',
+    inkPoints.slice(1).every((end, index) =>
+      segments.some(
+        ([startPoint, endPoint]) =>
+          near(startPoint[0], inkPoints[index][0]) &&
+          near(startPoint[1], inkPoints[index][1]) &&
+          near(endPoint[0], end[0]) &&
+          near(endPoint[1], end[1])
+      )
+    ),
+    JSON.stringify(segments)
+  );
+
+  const purpleOps = [
+    ...content.matchAll(
+      /(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(rg|RG)\b/g
+    ),
+  ]
+    .map((match) => ({
+      rgb: [Number(match[1]), Number(match[2]), Number(match[3])],
+      op: match[4],
+    }))
+    .filter(({ rgb }) => rgb.every((value, index) => near(value, PURPLE[index])));
+  check('purple text color exported', purpleOps.some((op) => op.op === 'rg'), JSON.stringify(purpleOps));
+
+  const fonts = pageFonts(reopened, page);
+  const times = fonts.find((font) => font.base.includes('Times-Roman'));
+  check('serif text exports Times-Roman', Boolean(times), JSON.stringify(fonts));
+  const tfOps = [
+    ...content.matchAll(/\/([^\s/]+)\s+([\d.]+)\s+Tf/g),
+  ].map((match) => ({ font: match[1], size: Number(match[2]) }));
+  check(
+    'resized serif font size preserved',
+    Boolean(times) &&
+      tfOps.some((op) => `/${op.font}` === times.key && near(op.size, fontSize, 0.001)),
+    JSON.stringify(tfOps)
+  );
+
+  const decodedStrings = [
+    ...[...content.matchAll(/<([0-9A-Fa-f]{2,})>/g)].map((match) =>
+      Buffer.from(match[1].length % 2 ? `${match[1]}0` : match[1], 'hex').toString('latin1')
+    ),
+    ...[...content.matchAll(/\(((?:\\.|[^\\)])*)\)\s*(?:Tj|TJ)/g)].map((match) => match[1]),
+  ];
+  check(
+    'purple serif text content exported',
+    decodedStrings.some((value) => value.includes(text)),
+    JSON.stringify(decodedStrings)
+  );
+
+  const boxH = Math.max(textRect.h, fontSize * 1.35 + 6);
+  const expectedX = textRect.x + 4;
+  const expectedY = textRect.y + boxH - fontSize - 3;
+  const textMatrices = [
+    ...content.matchAll(/1 0 0 1 (-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?) Tm/g),
+  ].map((match) => ({ x: Number(match[1]), y: Number(match[2]) }));
+  check(
+    'purple text position preserved',
+    textMatrices.some(({ x, y }) => near(x, expectedX, 0.01) && near(y, expectedY, 0.01)),
+    JSON.stringify({ expected: { x: expectedX, y: expectedY }, textMatrices })
+  );
 }
 
 console.log('\n[3] delete');
@@ -171,6 +327,20 @@ console.log('\n[7] recent files');
   check('most recent file comes first', entries[0] && entries[0].path === alpha, JSON.stringify(entries));
   check('duplicate paths are removed', entries.filter((item) => item.path === alpha).length === 1);
   check('recent entries include names', entries[0] && entries[0].name === 'alpha.pdf', JSON.stringify(entries[0]));
+
+  recent.setPosition(dir, alpha, { page: 2, offset: 0.4 });
+  const saved = recent.getPosition(dir, alpha);
+  check('reading position saved', saved && saved.page === 2 && saved.offset === 0.4, JSON.stringify(saved));
+  recent.add(dir, alpha);
+  const kept = recent.getPosition(dir, alpha);
+  check('reopening keeps reading position', kept && kept.page === 2, JSON.stringify(kept));
+  recent.remove(dir, alpha);
+  check('removing an entry drops its reading position', recent.getPosition(dir, alpha) === null);
+
+  const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipdf-legacy-'));
+  fs.writeFileSync(path.join(legacyDir, 'recent.json'), JSON.stringify([alpha]));
+  const legacy = recent.list(legacyDir);
+  check('legacy path-only history still loads', legacy.length === 1 && legacy[0].path === alpha, JSON.stringify(legacy));
 
   fs.unlinkSync(beta);
   entries = recent.list(dir);
