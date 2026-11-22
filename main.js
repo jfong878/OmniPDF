@@ -297,6 +297,20 @@ async function runViewerTextLayerSmoke(fixtureBase64) {
   });
   try {
     await viewerWindow.loadURL(`http://127.0.0.1:${port}/viewer.html`);
+    // viewer.js is an ES module, so did-finish-load can fire before it has
+    // evaluated. Poll for the hook instead of racing the module graph, which
+    // made this check fail intermittently depending on module fetch timing.
+    const deadline = Date.now() + 15000;
+    while (true) {
+      const ready = await viewerWindow.webContents
+        .executeJavaScript('typeof window.__smokeTextLayer === "function"')
+        .catch(() => false);
+      if (ready) break;
+      if (Date.now() >= deadline) {
+        throw new Error('viewer.js did not define window.__smokeTextLayer within 15 seconds');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     return await viewerWindow.webContents.executeJavaScript(
       `window.__smokeTextLayer(${JSON.stringify(fixtureBase64)})`
     );
