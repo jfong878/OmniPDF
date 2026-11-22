@@ -1,6 +1,6 @@
 {
   "name": "omnipdf",
-  "version": "1.2.0",
+  "version": "1.2.2",
   "private": true,
   "description": "OmniPDF - local PDF viewer, editor, form signer and OCR",
   "main": "main.js",

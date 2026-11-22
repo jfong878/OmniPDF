@@ -3,6 +3,53 @@
 All notable changes to OmniPDF are recorded here. Releases follow Semantic
 Versioning.
 
+## [1.2.2] - 2026-11-22
+
+### Fixed
+
+- Reopening a PDF now centers the saved page in the left thumbnail navigator
+  immediately, including deep into long documents. Thumbnails reserve their
+  page aspect ratio and the current page renders first, so the strip no longer
+  reflows and pushes the active thumbnail out of view while it fills in.
+- The Windows taskbar Jump List now mirrors the in-app recent-document history.
+  Removing a file from either list removes it from both and drops its saved
+  reading position. Clearing the in-app history only empties OmniPDF's own
+  Jump List category; it never clears the machine-wide Windows recent-documents
+  list.
+
+### Verified
+
+- `npm run smoke` reopens page 46 of a 60-page document and checks that the
+  viewer, page field and centered active thumbnail all match the saved place
+  immediately, throughout thumbnail rendering, and after every thumbnail has
+  rendered. The mid-render samples catch the strip reflowing under the active
+  page, which the final recenter would otherwise mask.
+- `npm run selftest` covers the exported annotation colors, fonts and geometry
+  as well as saved reading positions, including legacy recent-file files and
+  removal.
+
+## [1.2.1] - 2026-11-20
+
+### Added
+
+- Annotation editing now includes Draw color and width choices, Text color,
+  font and size choices, and move/resize handles with undo/redo history.
+
+### Fixed
+
+- Text annotation previews now scale with the page zoom instead of rendering at
+  a fixed CSS-pixel size, so notes keep the size shown in the editor when the
+  annotated PDF is saved and reopened. Preview fonts now use
+  PDF-metric-compatible families (Arial, Times New Roman, Courier New) so the
+  editor matches the flattened PDF.
+
+### Verified
+
+- The installed Windows build saved and reopened green ink and a purple serif
+  note at 196% zoom; the reopened note measured within 6 px of the editor's
+  resized preview, and the exported PDF contained the exact colors and
+  Times-Roman font.
+
 ## [1.2.0] - 2026-11-19
 
 ### Added
