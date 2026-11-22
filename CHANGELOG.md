@@ -3,6 +3,15 @@
 All notable changes to OmniPDF are recorded here. Releases follow Semantic
 Versioning.
 
+## [1.2.3] - 2026-11-22
+
+### Fixed
+
+- The viewer text-layer smoke check now waits for the viewer module to expose
+  `window.__smokeTextLayer` (up to 15 seconds) instead of probing immediately
+  after `did-finish-load`. The race with module fetch timing made the check
+  fail intermittently.
+
 ## [1.2.2] - 2026-11-22
 
 ### Fixed
