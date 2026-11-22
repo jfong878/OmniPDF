@@ -4817,12 +4817,24 @@ async function smokeReadingPositionCheck(positionPath) {
     const thumbVisible = Boolean(
       thumbBox && thumbBox.top >= sidebarBox.top - 1.5 && thumbBox.bottom <= sidebarBox.bottom + 1.5
     );
+    // The navigator scrolls the active page to the middle of the strip; a
+    // couple of pixels covers border rounding and fractional layout.
+    const CENTER_TOLERANCE = 1.5;
+    const thumbCenter = thumbBox ? thumbBox.top + thumbBox.height / 2 : null;
+    const sidebarCenter = sidebarBox.top + sidebarBox.height / 2;
+    const centerDelta = thumbCenter == null ? null : thumbCenter - sidebarCenter;
+    const thumbBadge = thumb ? thumb.querySelector('.thumb-label') : null;
     result.page = tab.current;
     result.label = el['page-input'].value;
     result.offset = Number(restoredOffset.toFixed(3));
     result.activeThumb = Boolean(thumb && thumb.classList.contains('is-current'));
     result.thumbVisible = thumbVisible;
     result.sidebarScrollTop = Math.round(sidebar.scrollTop);
+    result.thumbLabel = thumbBadge ? thumbBadge.textContent.trim() : '';
+    result.centerDelta = centerDelta == null ? null : Number(centerDelta.toFixed(2));
+    result.thumbCentered = centerDelta != null && Math.abs(centerDelta) <= CENTER_TOLERANCE;
+    result.badgeMatches =
+      Boolean(result.thumbLabel) && result.thumbLabel === result.label;
     result.ok =
       result.opened &&
       result.savedPage === targetPage &&
@@ -4837,6 +4849,8 @@ async function smokeReadingPositionCheck(positionPath) {
       result.thumbsRendered &&
       result.activeThumb &&
       result.thumbVisible &&
+      result.thumbCentered &&
+      result.badgeMatches &&
       result.sidebarScrollTop > 0 &&
       Math.abs(restoredOffset - targetOffset) <= 0.06;
     return result;
