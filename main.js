@@ -77,7 +77,7 @@ function userDir() {
 }
 
 const JUMPLIST_CATEGORY = 'Recent Documents';
-let lastJumpListKey = '';
+let lastJumpListKey = null;
 let lastJumpListCheck = 0;
 
 /**
@@ -98,6 +98,23 @@ function removedTarget(item) {
     if (path.extname(item.description).toLowerCase() === '.pdf') return item.description;
   }
   return '';
+}
+
+/**
+ * Windows ignores empty categories and restores its own Recent category, so
+ * an empty OmniPDF history still needs one non-file item to commit a custom
+ * category. This placeholder keeps the unrelated OS list out of the menu.
+ */
+function emptyJumpListItem() {
+  return {
+    type: 'task',
+    title: 'No recent documents',
+    program: process.execPath,
+    args: '',
+    iconPath: process.execPath,
+    iconIndex: 0,
+    description: 'No recent documents',
+  };
 }
 
 /**
@@ -151,15 +168,20 @@ function syncJumpList() {
 
   let status = 'error';
   try {
-    // Commit an empty list rather than passing null: null restores the
-    // Windows-managed Recent category, which can still hold stale entries
-    // from older builds and then no longer match the in-app history. This is
-    // the only cleanup: app.clearRecentDocuments() would wipe the user's
-    // machine-wide recent-documents list, not just OmniPDF's entries, so it
-    // must never be called from here.
-    status = app.setJumpList(
-      items.length ? [{ type: 'custom', name: JUMPLIST_CATEGORY, items }] : []
-    );
+    // Windows restores its own Recent category whenever no custom category
+    // is committed, including when setJumpList receives an empty array or a
+    // category with no items (Electron skips empty categories). Keep one
+    // custom "Recent Documents" category in both states; when the history is
+    // empty it holds a non-file placeholder. Never call
+    // app.clearRecentDocuments() here: it would wipe the machine-wide
+    // recent-documents list, not just OmniPDF's entries.
+    status = app.setJumpList([
+      {
+        type: 'custom',
+        name: JUMPLIST_CATEGORY,
+        items: items.length ? items : [emptyJumpListItem()],
+      },
+    ]);
   } catch (error) {
     status = (error && error.message) || 'error';
   }
