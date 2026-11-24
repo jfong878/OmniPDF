@@ -3,6 +3,14 @@
 All notable changes to OmniPDF are recorded here. Releases follow Semantic
 Versioning.
 
+## [1.2.4] - 2026-11-23
+
+### Fixed
+
+- Removed the SpiderBanner plugin from the NSIS one-click installer. Its
+  unloaded DLL crashed at exit; the installer now shows the standard progress
+  page and exits cleanly for interactive and silent installs.
+
 ## [1.2.3] - 2026-11-22
 
 ### Fixed

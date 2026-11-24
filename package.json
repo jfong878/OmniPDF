@@ -12,12 +12,14 @@
     "selftest": "node scripts/selftest.mjs",
     "smoke": "electron . --smoke",
     "verify:packaged": "node scripts/packaged-jumplist-check.mjs",
+    "verify:installer": "node scripts/installer-smoke.mjs",
+    "test:installer": "node scripts/installer-smoke.test.mjs",
     "chrome:build": "node scripts/build-chrome-extension.mjs",
     "chrome:package": "node scripts/package-chrome-extension.mjs",
     "chrome:smoke": "npm run chrome:package && node scripts/smoke-chrome-extension.mjs",
     "pack": "electron-builder --dir",
-    "dist": "electron-builder --win nsis --x64 --publish never",
-    "package": "electron-builder --win nsis --x64 --publish never"
+    "dist": "node scripts/patch-nsis-banner.mjs && electron-builder --win nsis --x64 --publish never",
+    "package": "node scripts/patch-nsis-banner.mjs && electron-builder --win nsis --x64 --publish never"
   },
   "dependencies": {
     "@signpdf/placeholder-pdf-lib": "^4.0.0",

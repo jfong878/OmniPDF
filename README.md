@@ -99,6 +99,40 @@ build is left in place; the user's existing OmniPDF Jump List is backed up and
 restored. It is Windows-only and is not part of `npm run dist`, `selftest`, or
 `smoke`.
 
+To smoke-test a built installer without interacting with it, run the setup
+silently and fail on a nonzero exit or a new OmniPDF crash report:
+
+```bash
+npm run verify:installer -- --installer dist/1.2.4/OmniPDF-Setup-1.2.4.exe
+```
+
+The check launches the setup with a literal `/S`, waits for it to exit, then
+compares Windows Error Reporting (WER) reports before and after the run. It
+fails if the installer exits nonzero or if a new OmniPDF report appears.
+`--runs <n>` repeats the install and `--wer-wait <seconds>` controls how long
+to wait for WER to publish a report. Close OmniPDF first; the check installs
+over the current per-user build and leaves it installed. It is Windows-only and
+is not part of `npm run dist`, `selftest`, or `smoke`.
+
+Git Bash rewrites a bare `/S` argument through MSYS path conversion to `S:/`,
+so the installer would run interactively instead of silently. To pass the
+literal NSIS switch manually from Git Bash, use either:
+
+```bash
+MSYS_NO_PATHCONV=1 ./dist/1.2.4/OmniPDF-Setup-1.2.4.exe /S
+./dist/1.2.4/OmniPDF-Setup-1.2.4.exe //S
+```
+
+The smoke check passes `/S` through `child_process` without a shell, so it is
+not affected by this conversion.
+
+If no WER report store is readable, the check prints a warning and reports
+"WER check unavailable" (a limited pass) instead of claiming the run was
+crash-free. `--wer-root <path>` (repeatable) scans a specific store instead of
+the system ones. `npm run test:installer` uses a temporary store and a stub
+installer to exercise the new-report failure path without writing to the real
+WER archive or installing OmniPDF.
+
 ## Auto-updates
 
 Installed builds check a generic HTTPS feed shortly after launch and every six
