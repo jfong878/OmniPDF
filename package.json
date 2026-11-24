@@ -11,6 +11,7 @@
     "fixture": "node scripts/make-fixture.mjs",
     "selftest": "node scripts/selftest.mjs",
     "smoke": "electron . --smoke",
+    "verify:packaged": "node scripts/packaged-jumplist-check.mjs",
     "chrome:build": "node scripts/build-chrome-extension.mjs",
     "chrome:package": "node scripts/package-chrome-extension.mjs",
     "chrome:smoke": "npm run chrome:package && node scripts/smoke-chrome-extension.mjs",

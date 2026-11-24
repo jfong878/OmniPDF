@@ -80,6 +80,25 @@ ZIP.
 `smoke` exits non-zero if the renderer fails to load, produce text, or exercise the
 new renderer paths, including the two-finger pinch preview and commit.
 
+To verify an installed Windows build's page-46 restore and taskbar Jump List,
+opt in with a built NSIS setup:
+
+```bash
+npm run verify:packaged -- --installer dist/1.2.4/OmniPDF-Setup-1.2.4.exe
+```
+
+Close OmniPDF before running the packaged check. The check installs the setup at
+the normal per-user location, uses an isolated profile, saves page 46 of a
+generated 60-page PDF, restarts the app, and checks that the page and offset are
+restored. It then verifies that OmniPDF's Windows custom destination list
+contains the recent PDF and switches to the "No recent documents" placeholder
+after history is cleared. It restarts the installed build once more without
+reopening the PDF and checks that the placeholder persists and that Windows'
+automatic recent destinations do not bring the cleared PDF back. The installed
+build is left in place; the user's existing OmniPDF Jump List is backed up and
+restored. It is Windows-only and is not part of `npm run dist`, `selftest`, or
+`smoke`.
+
 ## Auto-updates
 
 Installed builds check a generic HTTPS feed shortly after launch and every six
