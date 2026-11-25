@@ -142,6 +142,13 @@ Versioning.
 
 ### Added
 
+- Inserted annotations can be dragged while any annotation tool is active, so
+  a text note or box can be moved immediately after it is created without
+  switching to Select first.
+- A placed signature is a movable preview until **Sign document** is chosen;
+  that applies the digital signature immediately, and **Save** now only writes
+  the file. The preview can be discarded with its **×** button, and Undo after
+  signing returns to the movable preview.
 - Chrome Web Store release packaging with `npm run chrome:package`, a compliant
   128px store icon, privacy policy, listing copy, screenshots, and promo tile.
 - A **Diagnostics** panel in the Chrome extension popup that lists recent Gmail

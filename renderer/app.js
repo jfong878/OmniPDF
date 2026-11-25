@@ -27,7 +27,8 @@ const IDS = [
   'status-file', 'status-msg', 'btn-rotate', 'btn-delete-page', 'btn-extract',
   'btn-ocr', 'btn-sign', 'dlg-sign', 'sign-name', 'sign-reason', 'sign-location',
   'sign-pad', 'sign-pad-hint', 'sign-clear', 'sign-import', 'sign-file', 'sign-save',
-  'sign-status', 'sign-saved-list', 'sign-place-bar', 'sign-place-confirm', 'sign-place-cancel',
+  'sign-status', 'sign-saved-list', 'sign-place-hint', 'sign-place-bar', 'sign-place-confirm',
+  'sign-place-cancel',
   'dlg-ocr',
   'ocr-scope', 'ocr-lang', 'dlg-text', 'text-value', 'dlg-cert', 'cert-body',
   'dlg-props', 'props-body', 'props-path', 'props-reveal',
@@ -130,6 +131,7 @@ function createTab() {
     nextId: 1,
     signMode: false,
     signPlacement: null,
+    signDraft: null,
     history: { entries: [], index: -1, busy: false },
     drag: null,
     io: null,
@@ -144,6 +146,24 @@ function createTab() {
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const hasDoc = (s) => Boolean(s && s.pdf);
+
+// Browser windows that are occluded or minimised can pause
+// requestAnimationFrame. Layout only needs one frame to settle, so fall back to
+// a timer instead of leaving zoom (and the smoke run) waiting forever.
+function nextFrame(timeout = 200) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const frame = window.requestAnimationFrame(finish);
+    const timer = window.setTimeout(finish, timeout);
+  });
+}
 
 function pdfLoadOptions(bytes) {
   return {
@@ -199,6 +219,7 @@ function snapshotTab(s) {
     nextId: s.nextId,
     current: s.current,
     dirty: s.dirty,
+    signDraft: s.signDraft ? structuredClone(s.signDraft) : null,
   };
 }
 
@@ -212,12 +233,14 @@ function historyStateMatches(a, b) {
       rotations: a.rotations,
       annotations: a.annotations,
       formValues: a.formValues,
+      signDraft: a.signDraft,
     }) ===
       JSON.stringify({
         pageOrder: b.pageOrder,
         rotations: b.rotations,
         annotations: b.annotations,
         formValues: b.formValues,
+        signDraft: b.signDraft,
       })
   );
 }
@@ -403,7 +426,7 @@ function activateTab(tab) {
   el.thumbs.innerHTML = '';
   el.viewer.scrollTop = 0;
   syncChrome(tab);
-  syncSignPlacementBar(tab);
+  syncSignBars(tab);
 
   if (tab.pdf) {
     return buildPages(tab)
@@ -473,6 +496,7 @@ async function closeTab(tab) {
   el.thumbs.innerHTML = '';
   document.body.classList.remove('sign-mode');
   el['btn-sign'].classList.remove('is-active');
+  syncSignBars(state);
 
   const next = tabs[Math.min(pos, tabs.length - 1)] || null;
   cancelWheelZoom();
@@ -547,7 +571,17 @@ function availablePageWidth() {
 
 async function openBytes(s, bytes, name, filePath, options = {}) {
   if (!s || s.closed) return;
-  const { history = 'reset', dirty = false, build = true, position = null } = options;
+  const {
+    history = 'reset',
+    dirty = false,
+    build = true,
+    position = null,
+    keepSignDraft = false,
+  } = options;
+  // A rebuild keeps page indices in their display positions, so a pending
+  // signature has to travel with its page instead of its old index.
+  const draftPos =
+    keepSignDraft && s.signDraft ? s.pageOrder.indexOf(s.signDraft.page) : -1;
   if (position) {
     // Defer the restore until this tab owns the viewer again. Switching tabs
     // mid-load skips the build here, so the place must travel with the tab.
@@ -602,6 +636,13 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
   s.fileName = name;
   s.filePath = filePath || null;
   s.pageOrder = Array.from({ length: doc.numPages }, (_, i) => i);
+  if (s.signDraft) {
+    if (keepSignDraft && draftPos >= 0 && draftPos < doc.numPages) {
+      s.signDraft.page = draftPos;
+    } else {
+      s.signDraft = null;
+    }
+  }
   s.originalCount = doc.numPages;
   s.rotations = {};
   s.annotations = [];
@@ -625,8 +666,8 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
   if (s === state) {
     document.body.classList.remove('sign-mode', 'placing-signature');
     el['btn-sign'].classList.remove('is-active');
-    el['sign-place-bar'].hidden = true;
     syncChrome(s);
+    syncSignBars(s);
     if (build) {
       await buildPages(s);
       if (s === state) {
@@ -674,6 +715,7 @@ async function restoreHistory(s, targetIndex) {
     s.selected = null;
     s.formValues = { ...snap.formValues };
     s.nextId = snap.nextId;
+    s.signDraft = snap.signDraft ? structuredClone(snap.signDraft) : null;
     s.current = clamp(Number(snap.current) || 0, 0, Math.max(0, s.pageOrder.length - 1));
     s.drag = null;
     s.searchHits = [];
@@ -687,6 +729,7 @@ async function restoreHistory(s, targetIndex) {
     if (s.closed) return false;
     if (s === state) {
       syncChrome(s);
+      syncSignBars(s);
       scrollToPage(s, s.current);
     }
     return true;
@@ -1240,7 +1283,7 @@ async function layoutPage(s, idx) {
 
   paintAnnotations(s, idx);
   paintSearch(s, idx);
-  renderSignPlacement(s, idx);
+  renderSignLayer(s, idx);
 }
 
 function drawInkStroke(ctx, vp, ann) {
@@ -1336,7 +1379,9 @@ function paintAnnotations(s, idx) {
 
   const selected =
     s.selected != null ? s.annotations.find((a) => a.id === s.selected && a.page === idx) : null;
-  if (selected && tool === 'select' && !s.signMode) paintSelection(ctx, vp, selected);
+  if (selected && tool !== 'erase' && !s.signMode && !s.signPlacement) {
+    paintSelection(ctx, vp, selected);
+  }
 }
 
 function paintSearch(s, idx) {
@@ -1558,8 +1603,11 @@ function beginAnnotationDrag(s, idx, ev, ann, mode) {
 }
 
 function onPagePointerDown(s, ev, idx) {
-  if (!hasDoc(s) || s !== state || tool !== 'select' || s.signMode || ev.button !== 0) return;
-  if (ev.target.closest && ev.target.closest('.form-widget')) return;
+  if (!hasDoc(s) || s !== state || s.signMode || s.signPlacement || ev.button !== 0) return;
+  if (ev.target.closest && ev.target.closest('.form-widget, .sign-target, .sign-draft')) return;
+  // Erase is handled by the overlay so a click there cannot move the object
+  // it is meant to remove.
+  if (tool === 'erase') return;
   const entry = s.pageEls.get(idx);
   if (!entry || !entry.vp) return;
   const [px, py] = localPoint(ev, entry.div);
@@ -1577,12 +1625,14 @@ function onPagePointerDown(s, ev, idx) {
 
   const hit = hitAnnotationAt(s, idx, px, py);
   if (!hit) {
-    if (s.selected != null) {
+    if (tool === 'select' && s.selected != null) {
       s.selected = null;
       paintAnnotations(s, idx);
     }
     return;
   }
+  // Any insert tool can grab an existing object: pressing it moves the object
+  // instead of starting another note, box or stroke on top.
   s.selected = hit.id;
   paintAnnotations(s, idx);
   beginAnnotationDrag(s, idx, ev, hit, 'move');
@@ -1760,6 +1810,7 @@ async function onOverlayUp(s, ev, idx) {
 
 function addAnnotation(s, ann) {
   s.annotations.push(ann);
+  s.selected = ann.id;
   setDirty(s, true);
   pushHistory(s, { label: 'Add annotation' });
 }
@@ -2141,24 +2192,28 @@ async function prepareSignDialog() {
 
 /* ---------------------------------------------------------------- signing */
 
-function syncSignPlacementBar(s) {
+function syncSignBars(s) {
   if (s !== state) return;
-  const visible = Boolean(s && hasDoc(s) && s.signPlacement);
+  const placement = Boolean(s && hasDoc(s) && s.signPlacement);
+  const draft = Boolean(s && hasDoc(s) && s.signDraft);
+  const visible = placement || draft;
   el['sign-place-bar'].hidden = !visible;
-  document.body.classList.toggle('placing-signature', visible);
+  document.body.classList.toggle('placing-signature', placement);
+  if (!visible) return;
+  el['sign-place-hint'].textContent = placement
+    ? 'Drag the signature box to position it.'
+    : 'Drag the signature to its final position.';
+  el['sign-place-confirm'].textContent = placement ? 'Add signature…' : 'Sign document';
+  el['sign-place-cancel'].textContent = placement ? 'Cancel' : 'Discard';
 }
 
 function clearSignPlacement(s) {
   if (!s) return;
   s.signPlacement = null;
-  for (const idx of s.pageOrder) {
-    const layer = s.pageEls.get(idx)?.div.querySelector('.sign-layer');
-    if (layer) layer.replaceChildren();
-  }
+  for (const idx of s.pageOrder) renderSignLayer(s, idx);
   if (s === state) {
-    el['sign-place-bar'].hidden = true;
-    document.body.classList.remove('placing-signature');
     el['btn-sign'].classList.remove('is-active');
+    syncSignBars(s);
   }
 }
 
@@ -2174,35 +2229,171 @@ function cancelSignPlacement(s) {
   }
 }
 
-function renderSignPlacement(s, idx) {
+function discardSignDraft(s) {
+  const draft = s && s.signDraft;
+  if (!draft) return;
+  s.signDraft = null;
+  s.signMode = false;
+  s.signPlacement = null;
+  if (s === state) {
+    document.body.classList.remove('sign-mode', 'placing-signature');
+    el['btn-sign'].classList.remove('is-active');
+  }
+  for (const idx of s.pageOrder) layoutPage(s, idx);
+  syncSignBars(s);
+
+  // If the signature was the only unsaved change, discarding it returns the
+  // tab to its pre-placement state instead of leaving it looking edited.
+  const h = s.history;
+  let before = null;
+  for (let i = (h ? h.index : -1) - 1; i >= 0; i -= 1) {
+    if (!h.entries[i].signDraft) {
+      before = h.entries[i];
+      break;
+    }
+  }
+  const untouched = before && before.bytes === s.bytes && !hasPendingEdits(s);
+  setDirty(s, untouched ? before.dirty : true);
+  pushHistory(s, { label: 'Discard signature' });
+  setMsgFor(s, 'Placed signature discarded');
+}
+
+function renderSignLayer(s, idx) {
   const entry = s.pageEls.get(idx);
   if (!entry) return;
   const layer = entry.div.querySelector('.sign-layer');
   if (!layer) return;
-  const placement = s.signPlacement;
-  if (!placement || placement.page !== idx || !entry.vp) {
+  if (!entry.vp) {
     layer.replaceChildren();
     return;
   }
 
-  let target = layer.querySelector('.sign-target');
-  if (!target) {
-    target = document.createElement('div');
-    target.className = 'sign-target';
-    target.setAttribute('role', 'group');
-    target.setAttribute('aria-label', 'Signature placement. Drag to move.');
-    target.innerHTML =
-      '<span class="sign-target-label">Signature</span>' +
-      '<span class="sign-target-hint">Drag to move</span>';
-    target.addEventListener('pointerdown', (ev) => onSignTargetDown(s, ev, idx));
-    layer.appendChild(target);
+  const placement = s.signPlacement;
+  if (placement && placement.page === idx) {
+    let target = layer.querySelector('.sign-target');
+    if (!target) {
+      target = document.createElement('div');
+      target.className = 'sign-target';
+      target.setAttribute('role', 'group');
+      target.setAttribute('aria-label', 'Signature placement. Drag to move.');
+      target.innerHTML =
+        '<span class="sign-target-label">Signature</span>' +
+        '<span class="sign-target-hint">Drag to move</span>';
+      target.addEventListener('pointerdown', (ev) => onSignTargetDown(s, ev, idx));
+    }
+    layer.replaceChildren(target);
+    const r = viewportRect(entry.vp, placement.rect);
+    target.style.left = `${r.x}px`;
+    target.style.top = `${r.y}px`;
+    target.style.width = `${r.w}px`;
+    target.style.height = `${r.h}px`;
+    return;
   }
 
-  const r = viewportRect(entry.vp, placement.rect);
+  const draft = s.signDraft;
+  if (!draft || draft.page !== idx || s.signMode) {
+    layer.replaceChildren();
+    return;
+  }
+
+  let target = layer.querySelector('.sign-draft');
+  const key = `${draft.signedAt}|${draft.name}|${draft.signatureImage ? 'image' : 'text'}`;
+  if (!target || target.dataset.key !== key) {
+    target = document.createElement('div');
+    target.className = 'sign-draft';
+    target.dataset.key = key;
+    target.setAttribute('role', 'group');
+    target.setAttribute('aria-label', 'Placed signature. Drag to move; choose Sign document to apply it.');
+    if (draft.signatureImage) {
+      const image = document.createElement('img');
+      image.className = 'sign-draft-image';
+      image.alt = 'Placed signature';
+      image.src = `data:image/png;base64,${draft.signatureImage}`;
+      target.appendChild(image);
+    } else {
+      const label = document.createElement('span');
+      label.className = 'sign-draft-name';
+      label.textContent = `Signed by ${draft.name || 'OmniPDF User'}`;
+      target.appendChild(label);
+    }
+    const caption = document.createElement('span');
+    caption.className = 'sign-draft-caption';
+    caption.textContent = 'Drag to move · Sign document';
+    target.appendChild(caption);
+    const discard = document.createElement('button');
+    discard.type = 'button';
+    discard.className = 'sign-draft-discard';
+    discard.title = 'Discard this signature';
+    discard.setAttribute('aria-label', 'Discard this signature');
+    discard.textContent = '×';
+    discard.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    discard.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      discardSignDraft(s);
+    });
+    target.appendChild(discard);
+    target.addEventListener('pointerdown', (ev) => onSignDraftDown(s, ev, idx));
+  }
+  layer.replaceChildren(target);
+  const r = viewportRect(entry.vp, draft.rect);
   target.style.left = `${r.x}px`;
   target.style.top = `${r.y}px`;
   target.style.width = `${r.w}px`;
   target.style.height = `${r.h}px`;
+}
+
+function onSignDraftDown(s, ev, idx) {
+  const draft = s.signDraft;
+  const entry = s.pageEls.get(idx);
+  if (!draft || draft.page !== idx || !entry || !entry.vp || ev.button !== 0) return;
+  const start = pointerToUser(s, ev, idx);
+  if (!start) return;
+
+  ev.preventDefault();
+  ev.stopPropagation();
+  const target = ev.currentTarget;
+  const startRect = { ...draft.rect };
+  const pageW = entry.vp.width / entry.vp.scale;
+  const pageH = entry.vp.height / entry.vp.scale;
+  let moved = false;
+  target.classList.add('is-dragging');
+
+  const move = (event) => {
+    if (s.signDraft !== draft) return;
+    const point = pointerToUser(s, event, idx);
+    if (!point) return;
+    draft.rect.x = clamp(
+      startRect.x + point.ux - start.ux,
+      4,
+      Math.max(4, pageW - draft.rect.w - 4)
+    );
+    draft.rect.y = clamp(
+      startRect.y + point.uy - start.uy,
+      4,
+      Math.max(4, pageH - draft.rect.h - 4)
+    );
+    moved = true;
+    renderSignLayer(s, idx);
+  };
+
+  const finish = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', finish);
+    window.removeEventListener('pointercancel', finish);
+    target.classList.remove('is-dragging');
+    if (!moved || s !== state || s.signDraft !== draft) return;
+    setDirty(s, true);
+    pushHistory(s, { label: 'Move signature' });
+    setMsg('Signature moved — choose Sign document to apply it');
+  };
+
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', finish);
+  window.addEventListener('pointercancel', finish);
 }
 
 function onSignTargetDown(s, ev, idx) {
@@ -2234,7 +2425,7 @@ function onSignTargetDown(s, ev, idx) {
       4,
       Math.max(4, pageH - placement.rect.h - 4)
     );
-    renderSignPlacement(s, idx);
+    renderSignLayer(s, idx);
   };
 
   const finish = () => {
@@ -2243,7 +2434,7 @@ function onSignTargetDown(s, ev, idx) {
     window.removeEventListener('pointercancel', finish);
     target.classList.remove('is-dragging');
     if (s === state && s.signPlacement === placement) {
-      setMsg('Position set — choose Sign document to finish');
+      setMsg('Position set — choose Add signature to draw or import one');
     }
   };
 
@@ -2282,12 +2473,16 @@ async function placeSignature(s, ev, idx) {
   document.body.classList.remove('sign-mode');
   el['btn-sign'].classList.add('is-active');
   for (const i of s.pageOrder) layoutPage(s, i);
-  syncSignPlacementBar(s);
-  setMsg('Drag the signature box to move it, then choose Sign document');
+  syncSignBars(s);
+  setMsg('Drag the signature box to move it, then choose Add signature');
 }
 
 function startOrConfirmSign(s) {
   if (!hasDoc(s) || s !== state) return;
+  if (s.signDraft) {
+    setMsgFor(s, 'A signature is already placed — choose Sign document or Discard first');
+    return;
+  }
   if (s.signPlacement) {
     confirmSignature(s).catch((err) => setMsgFor(s, `Signing failed: ${err.message || err}`));
     return;
@@ -2306,34 +2501,90 @@ async function confirmSignature(s) {
   const ok = await openDialog(el['dlg-sign']);
   if (!ok) {
     if (s.closed) return;
-    syncSignPlacementBar(s);
-    setMsgFor(s, 'Signing cancelled — drag the box to adjust it, or sign when ready');
+    syncSignBars(s);
+    setMsgFor(s, 'Signature cancelled — drag the box to adjust it, or add one when ready');
     return;
   }
 
+  if (s.closed) return;
+  // Place a movable preview. The digital signature is applied only when the
+  // user chooses Sign document, so the mark can still be adjusted first.
+  s.signDraft = {
+    page: idx,
+    rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+    name: el['sign-name'].value.trim() || 'OmniPDF User',
+    reason: el['sign-reason'].value.trim(),
+    location: el['sign-location'].value.trim(),
+    signatureImage: signatureBase64(),
+    signedAt: new Date().toISOString(),
+  };
+  s.signPlacement = null;
+  s.signMode = false;
+  document.body.classList.remove('sign-mode');
+  el['btn-sign'].classList.remove('is-active');
+  syncSignBars(s);
+  for (const pageIdx of s.pageOrder) layoutPage(s, pageIdx);
+  setDirty(s, true);
+  pushHistory(s, { label: 'Place signature' });
+  setMsgFor(s, 'Signature placed — drag it, then choose Sign document');
+}
+
+/** Confirm replacing an existing signature before the document is rewritten. */
+async function confirmReplaceSignature() {
+  const dialog = el['dlg-signedit'];
+  const body = dialog.querySelector('p');
+  const confirm = dialog.querySelector('button[value="ok"]');
+  const bodyText = body.textContent;
+  const confirmText = confirm.textContent;
+  body.textContent =
+    'This PDF already has a digital signature. Applying this signature rewrites ' +
+    'the document and replaces it. Continue?';
+  confirm.textContent = 'Sign and replace';
+  try {
+    return await openDialog(dialog);
+  } finally {
+    body.textContent = bodyText;
+    confirm.textContent = confirmText;
+  }
+}
+
+/** Apply the placed preview now; Save only writes the resulting bytes. */
+async function commitSignature(s) {
+  const draft = s && s.signDraft;
+  if (!hasDoc(s) || s !== state || !draft || s.signing) return;
+  // Pending page deletions are applied while flattening, so the signature
+  // must target its position in the kept page order.
+  const signPage = s.pageOrder.indexOf(draft.page);
+  if (signPage < 0) {
+    setMsgFor(s, 'Cannot sign: the placed signature was on a deleted page');
+    return;
+  }
+  if (pdfHasSignature(s.bytes)) {
+    const ok = await confirmReplaceSignature();
+    if (!ok) {
+      if (!s.closed) setMsgFor(s, 'Signing cancelled');
+      return;
+    }
+    if (s.closed) return;
+  }
+
+  s.signing = true;
   setMsgFor(s, 'Signing…');
   try {
-    const result = await window.omnipdf.sign({
-      bytes: s.bytes,
-      pageIndex: idx,
-      rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
-      name: el['sign-name'].value.trim() || 'OmniPDF User',
-      reason: el['sign-reason'].value.trim(),
-      location: el['sign-location'].value.trim(),
-      signatureImage: signatureBase64() || undefined,
-      formValues: {},
-      annotations: [],
-      pageOps: { rotations: {} },
-    });
-
+    const base = await buildEditedBytes(s);
     if (s.closed) return;
-    await openBytes(s, result.bytes, s.fileName, s.filePath, { history: 'none', dirty: true });
-    setDirty(s, true);
+    const bytes = await signDraftBytes(base, draft, signPage);
+    if (s.closed) return;
+    s.signDraft = null;
+    await openBytes(s, bytes, s.fileName, s.filePath, { history: 'none', dirty: true });
+    if (s.closed) return;
     pushHistory(s, { label: 'Sign document' });
-    setMsgFor(s, 'Signed — save to write the signature to disk');
+    syncSignBars(s);
+    setMsgFor(s, 'Signed — Save to write the signed file');
   } catch (err) {
     setMsgFor(s, `Signing failed: ${err.message || err}`);
-    if (s.signPlacement) syncSignPlacementBar(s);
+  } finally {
+    s.signing = false;
   }
 }
 
@@ -2374,7 +2625,11 @@ async function flushEdits(s) {
   }
   const bytes = await buildEditedBytes(s);
   if (s.closed) return;
-  await openBytes(s, bytes, s.fileName, s.filePath, { history: 'none', dirty: true });
+  await openBytes(s, bytes, s.fileName, s.filePath, {
+    history: 'none',
+    dirty: true,
+    keepSignDraft: true,
+  });
   if (!s.closed) syncHistoryCurrent(s);
 }
 
@@ -2395,8 +2650,30 @@ function hasPendingEdits(s) {
   );
 }
 
+/** Apply a placed signature to a copy of `bytes`; the draft stays in the
+    open document so it can still be moved or discarded. */
+async function signDraftBytes(bytes, draft, pageIndex) {
+  const result = await window.omnipdf.sign({
+    bytes,
+    pageIndex,
+    rect: { x: draft.rect.x, y: draft.rect.y, w: draft.rect.w, h: draft.rect.h },
+    name: draft.name,
+    reason: draft.reason,
+    location: draft.location,
+    signatureImage: draft.signatureImage || undefined,
+    formValues: {},
+    annotations: [],
+    pageOps: { rotations: {} },
+  });
+  return result.bytes;
+}
+
 async function save(s, asNew) {
   if (!hasDoc(s) || s.closed) return;
+  if (s.signDraft) {
+    setMsgFor(s, 'The placed signature is not applied yet — choose Sign document or Discard');
+    return;
+  }
   const signed = pdfHasSignature(s.bytes);
   const pending = hasPendingEdits(s);
 
@@ -2411,7 +2688,7 @@ async function save(s, asNew) {
   setMsgFor(s, 'Saving…');
   // A signed PDF must be written byte-for-byte. Running it through the edit
   // pipeline would rewrite the document and strip its signature dictionary.
-  const bytes = signed && !pending ? s.bytes : await buildEditedBytes(s);
+  let bytes = signed && !pending ? s.bytes : await buildEditedBytes(s);
 
   let target = s.filePath;
   if (asNew || !target) {
@@ -2435,7 +2712,12 @@ async function save(s, asNew) {
   setDirty(s, false);
   syncHistoryCurrent(s);
   refreshRecentFiles();
-  setMsgFor(s, signed && pending ? 'Saved a modified copy; the previous signature was removed' : 'Saved');
+  setMsgFor(
+    s,
+    signed && pending
+      ? 'Saved a modified copy; the previous signature was removed'
+      : 'Saved'
+  );
 }
 
 async function extractCurrent(s) {
@@ -2504,7 +2786,11 @@ async function runOcr(s) {
       pageOps: { rotations: {} },
     });
     if (s.closed) return;
-    await openBytes(s, result.bytes, s.fileName, s.filePath, { history: 'none', dirty: true });
+    await openBytes(s, result.bytes, s.fileName, s.filePath, {
+      history: 'none',
+      dirty: true,
+      keepSignDraft: true,
+    });
     setDirty(s, true);
     pushHistory(s, { label: 'Run OCR' });
     const words = result.results.reduce((sum, r) => sum + r.wordCount, 0);
@@ -2798,7 +3084,7 @@ async function applyScale(s, focal = null) {
   }
 
   s.layoutScale = nextScale;
-  await new Promise((resolve) => requestAnimationFrame(resolve));
+  await nextFrame();
   if (s !== state) return;
   if (!scrollFocalIntoView(focal) && anchorEl) {
     // Without a page under the fingers, retain the previous page-top anchor.
@@ -3486,11 +3772,13 @@ async function deleteCurrent(s) {
   s.pageOrder.splice(pos, 1);
   s.pageEls.delete(idx);
   s.selected = null;
+  if (s.signDraft && s.signDraft.page === idx) s.signDraft = null;
   const thumb = s.thumbEls.get(idx);
   if (thumb) thumb.remove();
   s.thumbEls.delete(idx);
   await buildPages(s);
   if (s !== state) return;
+  syncSignBars(s);
   s.current = Math.min(pos, s.pageOrder.length - 1);
   el['page-total'].textContent = `/ ${s.pageOrder.length}`;
   el['page-input'].max = String(s.pageOrder.length);
@@ -3724,7 +4012,7 @@ function clearPrintImages() {
 async function preparePrintImages(s) {
   if (!hasDoc(s)) return 0;
   clearPrintImages();
-  const bytes = hasPendingEdits(s) ? await buildEditedBytes(s) : s.bytes;
+  let bytes = hasPendingEdits(s) ? await buildEditedBytes(s) : s.bytes;
   const doc = await pdfjsLib.getDocument(pdfLoadOptions(bytes)).promise;
   const count = doc.numPages;
   try {
@@ -3993,10 +4281,16 @@ function bind() {
   el['btn-ocr'].addEventListener('click', () => runOcr(state));
   el['btn-sign'].addEventListener('click', () => startOrConfirmSign(state));
   el['sign-place-confirm'].addEventListener('click', () => {
-    if (state) confirmSignature(state).catch((err) => setMsg(`Signing failed: ${err.message || err}`));
+    const s = state;
+    if (!s) return;
+    const run = s.signDraft ? commitSignature(s) : confirmSignature(s);
+    run.catch((err) => setMsgFor(s, `Signing failed: ${err.message || err}`));
   });
   el['sign-place-cancel'].addEventListener('click', () => {
-    if (state) cancelSignPlacement(state);
+    const s = state;
+    if (!s) return;
+    if (s.signDraft) discardSignDraft(s);
+    else cancelSignPlacement(s);
   });
   el['btn-rotate'].addEventListener('click', () => rotateCurrent(state));
   el['btn-delete-page'].addEventListener('click', () => deleteCurrent(state));
@@ -5266,9 +5560,9 @@ async function smokeAnnotationCheck(tab, savePath) {
       textPreviewMatches = previews.map((preview) => preview.match);
     }
 
-    // 6. Select, move, and resize the text note.
-    document.querySelector('[data-tool="select"]').click();
-    await wait(100);
+    // 6. The Text tool is still active after insertion: pressing the note
+    // must select and move it without switching tools first. The same drag
+    // path must also expose its resize handles.
     entry = tab.pageEls.get(tab.pageOrder[0]);
     pageRect = entry.div.getBoundingClientRect();
     let textMoveCheck = false;
@@ -5562,6 +5856,190 @@ async function smokeAnnotationCheck(tab, savePath) {
     setTool('select');
   }
   return verdict;
+}
+
+/* A placed signature stays draggable as a preview; Sign document applies the
+   digital signature at that position, and Save only writes the result. */
+async function smokeSignatureDraftCheck(tab, savePath) {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let saved = false;
+  const verdict = { ok: false };
+
+  try {
+    setTool('select');
+    const idx = tab.pageOrder[0];
+    let entry = tab.pageEls.get(idx);
+    for (let i = 0; i < 100; i += 1) {
+      if (entry && entry.vp) break;
+      await wait(50);
+      entry = tab.pageEls.get(idx);
+    }
+    if (!entry || !entry.vp) throw new Error('signature page not ready');
+
+    tab.signPlacement = { page: idx, rect: { x: 120, y: 500, w: 220, h: 74 } };
+    tab.signMode = false;
+    await layoutPage(tab, idx);
+
+    const pending = confirmSignature(tab);
+    let dialogOpened = false;
+    for (let i = 0; i < 100 && !dialogOpened; i += 1) {
+      await wait(20);
+      dialogOpened = el['dlg-sign'].open;
+    }
+    if (!dialogOpened) {
+      el['dlg-sign'].close('cancel');
+      await pending;
+      throw new Error('sign dialog did not open');
+    }
+    el['sign-name'].value = 'Smoke Signer';
+    el['sign-reason'].value = 'Drag check';
+    el['sign-location'].value = '';
+    el['dlg-sign'].querySelector('button[value="ok"]').click();
+    await pending;
+    await wait(100);
+
+    let target = entry.div.querySelector('.sign-draft');
+    for (let i = 0; i < 40 && !target; i += 1) {
+      await wait(50);
+      target = entry.div.querySelector('.sign-draft');
+    }
+    const draftPlaced = Boolean(tab.signDraft && target && !tab.signPlacement && tab.dirty);
+
+    let moved = false;
+    let movedPx = null;
+    if (draftPlaced) {
+      const before = viewportRect(entry.vp, tab.signDraft.rect);
+      const layerRect = entry.div.querySelector('.anno-layer').getBoundingClientRect();
+      const startX = layerRect.left + before.x + before.w / 2;
+      const startY = layerRect.top + before.y + before.h / 2;
+      const fire = (type, x, y, buttons, targetEl) =>
+        targetEl.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            pointerId: 2,
+            pointerType: 'mouse',
+            isPrimary: true,
+            button: 0,
+            buttons,
+            clientX: x,
+            clientY: y,
+          })
+        );
+      fire('pointerdown', startX, startY, 1, target);
+      for (let i = 1; i <= 6; i += 1) {
+        fire('pointermove', startX + (80 * i) / 6, startY + (40 * i) / 6, 1, window);
+      }
+      fire('pointerup', startX + 80, startY + 40, 0, window);
+      await wait(100);
+      const after = viewportRect(entry.vp, tab.signDraft.rect);
+      movedPx = { dx: Math.round(after.x - before.x), dy: Math.round(after.y - before.y) };
+      moved = Math.abs(after.x - before.x - 80) < 2 && Math.abs(after.y - before.y - 40) < 2;
+    }
+    const dragCheck = draftPlaced && moved;
+
+    // Save must not apply an uncommitted preview.
+    let saveBlocked = false;
+    if (dragCheck) {
+      await save(tab, false);
+      saveBlocked =
+        !pdfHasSignature(tab.bytes) &&
+        el['status-msg'].textContent.includes('not applied yet');
+    }
+
+    // The visible discard button clears the draft, and Undo restores it.
+    let discardCleared = false;
+    let discardClean = false;
+    let discardUndone = false;
+    if (dragCheck) {
+      const discard = entry.div.querySelector('.sign-draft-discard');
+      if (discard) {
+        discard.click();
+        await wait(100);
+        discardCleared =
+          !tab.signDraft && el['status-msg'].textContent === 'Placed signature discarded';
+        discardClean = discardCleared && !tab.dirty;
+      }
+      if (discardCleared) {
+        await undoDocument(tab);
+        await wait(150);
+        discardUndone = Boolean(tab.signDraft);
+      }
+    }
+
+    // Sign document applies the restored preview before Save touches the file.
+    const barReady =
+      !el['sign-place-bar'].hidden &&
+      el['sign-place-confirm'].textContent === 'Sign document';
+    let committed = false;
+    let commitMessage = '';
+    if (dragCheck && discardUndone && barReady) {
+      el['sign-place-confirm'].click();
+      for (let i = 0; i < 120; i += 1) {
+        await wait(50);
+        if (pdfHasSignature(tab.bytes) && !tab.signDraft) break;
+      }
+      committed = pdfHasSignature(tab.bytes) && !tab.signDraft;
+      commitMessage = el['status-msg'].textContent;
+    }
+
+    let savedMessage = '';
+    let signedBytes = false;
+    let draftAfter = true;
+    if (committed && savePath) {
+      await save(tab, false);
+      saved = true;
+      savedMessage = el['status-msg'].textContent;
+      signedBytes = pdfHasSignature(tab.bytes);
+      draftAfter = Boolean(tab.signDraft);
+    }
+
+    verdict.ok =
+      dragCheck &&
+      saveBlocked &&
+      discardCleared &&
+      discardClean &&
+      discardUndone &&
+      barReady &&
+      committed &&
+      commitMessage.startsWith('Signed') &&
+      saved &&
+      savedMessage === 'Saved' &&
+      signedBytes &&
+      !draftAfter;
+    verdict.dialogOpened = dialogOpened;
+    verdict.draftPlaced = draftPlaced;
+    verdict.moved = moved;
+    verdict.movedPx = movedPx;
+    verdict.dragCheck = dragCheck;
+    verdict.saveBlocked = saveBlocked;
+    verdict.barReady = barReady;
+    verdict.committed = committed;
+    verdict.commitMessage = commitMessage;
+    verdict.discardCleared = discardCleared;
+    verdict.discardClean = discardClean;
+    verdict.discardUndone = discardUndone;
+    verdict.saved = saved;
+    verdict.savedMessage = savedMessage;
+    verdict.signedBytes = signedBytes;
+    verdict.draftAfter = draftAfter;
+    return verdict;
+  } finally {
+    if (el['dlg-sign'].open) el['dlg-sign'].close('cancel');
+    if (!saved) {
+      tab.signDraft = null;
+      tab.signPlacement = null;
+      tab.signMode = false;
+      document.body.classList.remove('sign-mode', 'placing-signature');
+      el['btn-sign'].classList.remove('is-active');
+      syncSignBars(tab);
+      setDirty(tab, false);
+      resetHistory(tab);
+      if (tab === state) {
+        for (const pageIdx of tab.pageOrder) layoutPage(tab, pageIdx);
+      }
+    }
+  }
 }
 
 /* Smoke test hook used by `npm run smoke`. */
@@ -5966,6 +6444,7 @@ window.__smoke = async (base64, variantBase64, savePath, positionPath) => {
       await wait(50);
     }
     const annotationEditor = await smokeAnnotationCheck(first, savePath);
+    const signatureDraft = await smokeSignatureDraftCheck(first, savePath);
     const fullscreen = await smokeFullscreenCheck(first);
     const layout = await smokeLayoutCheck(bytes, variantBytes);
 
@@ -5980,9 +6459,11 @@ window.__smoke = async (base64, variantBase64, savePath, positionPath) => {
         pinchCheck &&
         textLayerCheck &&
         annotationEditor.ok &&
+        signatureDraft.ok &&
         fullscreen.check &&
         layout.ok,
       annotationEditor,
+      signatureDraft,
       fullscreen,
       layout,
       pages: first.pdf.numPages,

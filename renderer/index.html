@@ -125,7 +125,7 @@
               </div>
             </div>
             <div class="ink-preview text-preview"><canvas id="text-preview" width="580" height="72" aria-label="Text style preview"></canvas></div>
-            <p class="draw-tip">Drag on the page to place a note. Use Select to move it or drag a corner to resize.</p>
+            <p class="draw-tip">Drag on the page to place a note. Drag the note to move it, or drag a corner handle to resize.</p>
           </div>
         </div>
         <button class="tool" data-tool="erase" title="Erase an annotation">Erase</button>
@@ -178,9 +178,9 @@
       </section>
     </main>
 
-    <div id="sign-place-bar" hidden role="region" aria-label="Signature placement">
-      <span>Drag the signature box to position it.</span>
-      <button id="sign-place-confirm" class="primary">Sign document…</button>
+    <div id="sign-place-bar" hidden role="region" aria-label="Signature">
+      <span id="sign-place-hint">Drag the signature box to position it.</span>
+      <button id="sign-place-confirm" class="primary">Add signature…</button>
       <button id="sign-place-cancel">Cancel</button>
     </div>
 
@@ -197,10 +197,10 @@
 
     <dialog id="dlg-sign">
       <form method="dialog">
-        <h2>Sign document</h2>
+        <h2>Add signature</h2>
         <p class="muted">
-          Draw with a mouse, pen, or touch—or import a signature image. The visible signature is
-          embedded in the PDF; the digital signature still uses your local self-signed identity.
+          Draw with a mouse, pen, or touch—or import a signature image. Place it as a movable
+          preview, then choose Sign document to apply your local self-signed digital signature.
         </p>
         <label>Name <input id="sign-name" type="text" value="OmniPDF User" /></label>
         <div class="sig-pad-wrap">
@@ -222,7 +222,7 @@
         <label>Location <input id="sign-location" type="text" placeholder="Optional" /></label>
         <menu>
           <button value="cancel">Cancel</button>
-          <button value="ok" class="primary" id="sign-confirm">Sign</button>
+          <button value="ok" class="primary" id="sign-confirm">Place signature</button>
         </menu>
       </form>
     </dialog>

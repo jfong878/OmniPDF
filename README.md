@@ -258,9 +258,15 @@ modified copy without the prior signature.
 document byte range (placeholder via `@signpdf/placeholder-pdf-lib`, applied by
 `@signpdf/signpdf`). The visible signature can be drawn with a mouse, pen, or
 touch, or imported as PNG/JPEG. After choosing Sign, click the page once to
-place the dashed signature box, drag it to the exact position, then choose
-**Sign document**. Saved signatures live under `%APPDATA%\OmniPDF\signatures`
-and are embedded as an appearance; they do not change the signing identity.
+place the dashed box, drag it, then choose **Add signature** and draw or import
+the signature. That places a movable preview; drag it to its final position and
+choose **Sign document** to apply the PKCS#7 signature immediately. **Save**
+only writes the file: it refuses while an unapplied preview is on the page. The
+**×** button discards the preview, and Undo after signing returns to the movable
+preview. Print and Extract use the document's current bytes, so they include a
+signature only after **Sign document**. Saved signatures live under
+`%APPDATA%\OmniPDF\signatures` and are embedded as an appearance; they do not
+change the signing identity.
 
 **History.** Each tab keeps up to 40 document snapshots. The toolbar arrows
 walk backward and forward through form edits, annotations, page rotation and
