@@ -99,6 +99,22 @@ build is left in place; the user's existing OmniPDF Jump List is backed up and
 restored. It is Windows-only and is not part of `npm run dist`, `selftest`, or
 `smoke`.
 
+To run the built setup interactively and fail on its exit status or a fresh
+crash report, opt in with:
+
+```bash
+npm run verify:packaged-installer -- --installer dist/1.2.4/OmniPDF-Setup-1.2.4.exe
+```
+
+Close OmniPDF first. The check launches the one-click setup without `/S`,
+records its exit code, and compares Windows Error Reporting (WER) reports
+before and after the run. It fails if the setup exits nonzero, times out, or
+leaves a new OmniPDF report. If no WER report store can be read, it fails
+rather than claiming a clean run. The setup installs at the normal per-user location
+and launches the app when it finishes; the check closes that app afterward.
+Use `--timeout` or `--wer-wait` to adjust the limits. It is Windows-only and is
+not part of `npm run dist`, `selftest`, or `smoke`.
+
 To smoke-test a built installer without interacting with it, run the setup
 silently and verify its exit code, installed version, and new OmniPDF crash
 reports:

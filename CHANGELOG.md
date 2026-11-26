@@ -10,6 +10,10 @@ Versioning.
 - Removed the SpiderBanner plugin from the NSIS one-click installer. Its
   unloaded DLL crashed at exit; the installer now shows the standard progress
   page and exits cleanly for interactive and silent installs.
+- An empty OmniPDF history now commits a custom "Recent Documents" category
+  containing a non-file "No recent documents" item. Windows otherwise restores
+  its automatic Recent category, which can include unrelated PDFs. The empty
+  state is also committed on first launch.
 
 ## [1.2.3] - 2026-11-22
 

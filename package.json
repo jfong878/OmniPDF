@@ -1,6 +1,6 @@
 {
   "name": "omnipdf",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "private": true,
   "description": "OmniPDF - local PDF viewer, editor, form signer and OCR",
   "main": "main.js",
@@ -12,6 +12,7 @@
     "selftest": "node scripts/selftest.mjs",
     "smoke": "electron . --smoke",
     "verify:packaged": "node scripts/packaged-jumplist-check.mjs",
+    "verify:packaged-installer": "node scripts/packaged-installer-check.mjs",
     "verify:installer": "node scripts/installer-smoke.mjs",
     "test:installer": "node scripts/installer-smoke.test.mjs",
     "chrome:build": "node scripts/build-chrome-extension.mjs",
