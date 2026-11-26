@@ -3767,12 +3767,13 @@ async function deleteCurrent(s) {
   }
   const pos = s.current;
   const idx = s.pageOrder[pos];
+  const droppedDraft = Boolean(s.signDraft && s.signDraft.page === idx);
   const entry = s.pageEls.get(idx);
   if (entry && s.io) s.io.unobserve(entry.div);
   s.pageOrder.splice(pos, 1);
   s.pageEls.delete(idx);
   s.selected = null;
-  if (s.signDraft && s.signDraft.page === idx) s.signDraft = null;
+  if (droppedDraft) s.signDraft = null;
   const thumb = s.thumbEls.get(idx);
   if (thumb) thumb.remove();
   s.thumbEls.delete(idx);
@@ -3784,8 +3785,12 @@ async function deleteCurrent(s) {
   el['page-input'].max = String(s.pageOrder.length);
   scrollToPage(s, s.current);
   setDirty(s, true);
-  pushHistory(s, { label: 'Delete page' });
-  setMsg('Page deleted — save to apply');
+  pushHistory(s, { label: droppedDraft ? 'Delete page and signature' : 'Delete page' });
+  setMsg(
+    droppedDraft
+      ? 'Page deleted — placed signature discarded'
+      : 'Page deleted — save to apply'
+  );
 }
 
 /* -------------------------------------------------------------------- open */
@@ -5938,6 +5943,39 @@ async function smokeSignatureDraftCheck(tab, savePath) {
     }
     const dragCheck = draftPlaced && moved;
 
+    // Deleting the page that holds the preview must say so, and one Back must
+    // restore both the page and the movable signature.
+    let deleteCleared = false;
+    let deleteHidden = false;
+    let deleteUndone = false;
+    let deleteBar = false;
+    let deleteMessage = '';
+    if (dragCheck) {
+      scrollToPage(tab, 0);
+      const pagesBefore = tab.pageOrder.length;
+      await deleteCurrent(tab);
+      deleteMessage = el['status-msg'].textContent;
+      deleteCleared =
+        !tab.signDraft &&
+        tab.pageOrder.length === pagesBefore - 1 &&
+        !tab.pageOrder.includes(idx) &&
+        deleteMessage.includes('signature discarded');
+      deleteHidden = el['sign-place-bar'].hidden;
+      await undoDocument(tab);
+      // Undo rebuilds the pages, so lay the signature page out before looking
+      // for its overlay rather than sleeping and hoping it rendered.
+      await layoutPage(tab, idx);
+      deleteUndone =
+        Boolean(tab.signDraft) &&
+        tab.pageOrder.length === pagesBefore &&
+        tab.pageOrder.includes(idx) &&
+        el['status-msg'].textContent === 'Back: undid Delete page and signature';
+      deleteBar =
+        !el['sign-place-bar'].hidden &&
+        el['sign-place-confirm'].textContent === 'Sign document';
+    }
+    const pageDeleteCheck = deleteCleared && deleteHidden && deleteUndone && deleteBar;
+
     // Save must not apply an uncommitted preview.
     let saveBlocked = false;
     if (dragCheck) {
@@ -5952,7 +5990,8 @@ async function smokeSignatureDraftCheck(tab, savePath) {
     let discardClean = false;
     let discardUndone = false;
     if (dragCheck) {
-      const discard = entry.div.querySelector('.sign-draft-discard');
+      const restored = tab.pageEls.get(idx);
+      const discard = restored && restored.div.querySelector('.sign-draft-discard');
       if (discard) {
         discard.click();
         await wait(100);
@@ -5962,7 +6001,6 @@ async function smokeSignatureDraftCheck(tab, savePath) {
       }
       if (discardCleared) {
         await undoDocument(tab);
-        await wait(150);
         discardUndone = Boolean(tab.signDraft);
       }
     }
@@ -5994,8 +6032,78 @@ async function smokeSignatureDraftCheck(tab, savePath) {
       draftAfter = Boolean(tab.signDraft);
     }
 
+    // Signing a PDF that is already signed must ask before replacing it.
+    // Cancel keeps the draft and the bytes; confirming applies the new mark.
+    let replaceDialogOpened = false;
+    let replacePrompt = '';
+    let replaceConfirmLabel = '';
+    let replaceCancelKept = false;
+    let replaceCancelBytes = false;
+    let replaceCancelMessage = '';
+    let replaced = false;
+    let replaceMessage = '';
+    if (saved && signedBytes) {
+      const signedBefore = tab.bytes;
+      tab.signDraft = {
+        page: tab.pageOrder[0],
+        rect: { x: 120, y: 500, w: 220, h: 74 },
+        name: 'Smoke Signer',
+        reason: 'Replace check',
+        location: '',
+        signatureImage: null,
+        signedAt: new Date().toISOString(),
+      };
+      tab.signPlacement = null;
+      tab.signMode = false;
+      setDirty(tab, true);
+      syncSignBars(tab);
+      for (const pageIdx of tab.pageOrder) layoutPage(tab, pageIdx);
+      pushHistory(tab, { label: 'Place signature' });
+
+      el['sign-place-confirm'].click();
+      const dialog = el['dlg-signedit'];
+      for (let i = 0; i < 100 && !dialog.open; i += 1) await wait(20);
+      replaceDialogOpened = dialog.open;
+      if (replaceDialogOpened) {
+        replacePrompt = dialog.querySelector('p').textContent;
+        replaceConfirmLabel = dialog.querySelector('button[value="ok"]').textContent;
+        dialog.querySelector('button[value="cancel"]').click();
+        await wait(150);
+        replaceCancelKept = Boolean(tab.signDraft);
+        replaceCancelBytes = tab.bytes === signedBefore;
+        replaceCancelMessage = el['status-msg'].textContent;
+
+        el['sign-place-confirm'].click();
+        for (let i = 0; i < 100 && !dialog.open; i += 1) await wait(20);
+        dialog.querySelector('button[value="ok"]').click();
+        // openBytes swaps the bytes before its page rebuild finishes; wait for
+        // the whole commit so the following fullscreen check cannot race it.
+        const settled = () =>
+          !tab.signing &&
+          tab.bytes !== signedBefore &&
+          pdfHasSignature(tab.bytes) &&
+          !tab.signDraft &&
+          tab.pageEls.size === tab.pageOrder.length &&
+          [...tab.pageEls.values()].every((entry) => entry.vp) &&
+          el['sign-place-bar'].hidden;
+        for (let i = 0; i < 160 && !settled(); i += 1) await wait(50);
+        replaced = settled();
+        replaceMessage = el['status-msg'].textContent;
+      }
+    }
+    const replaceCheck =
+      replaceDialogOpened &&
+      replacePrompt.includes('already has a digital signature') &&
+      replaceConfirmLabel === 'Sign and replace' &&
+      replaceCancelKept &&
+      replaceCancelBytes &&
+      replaceCancelMessage === 'Signing cancelled' &&
+      replaced &&
+      replaceMessage.startsWith('Signed');
+
     verdict.ok =
       dragCheck &&
+      pageDeleteCheck &&
       saveBlocked &&
       discardCleared &&
       discardClean &&
@@ -6006,7 +6114,8 @@ async function smokeSignatureDraftCheck(tab, savePath) {
       saved &&
       savedMessage === 'Saved' &&
       signedBytes &&
-      !draftAfter;
+      !draftAfter &&
+      replaceCheck;
     verdict.dialogOpened = dialogOpened;
     verdict.draftPlaced = draftPlaced;
     verdict.moved = moved;
@@ -6016,6 +6125,12 @@ async function smokeSignatureDraftCheck(tab, savePath) {
     verdict.barReady = barReady;
     verdict.committed = committed;
     verdict.commitMessage = commitMessage;
+    verdict.deleteCleared = deleteCleared;
+    verdict.deleteHidden = deleteHidden;
+    verdict.deleteUndone = deleteUndone;
+    verdict.deleteBar = deleteBar;
+    verdict.deleteMessage = deleteMessage;
+    verdict.pageDeleteCheck = pageDeleteCheck;
     verdict.discardCleared = discardCleared;
     verdict.discardClean = discardClean;
     verdict.discardUndone = discardUndone;
@@ -6023,6 +6138,15 @@ async function smokeSignatureDraftCheck(tab, savePath) {
     verdict.savedMessage = savedMessage;
     verdict.signedBytes = signedBytes;
     verdict.draftAfter = draftAfter;
+    verdict.replaceDialogOpened = replaceDialogOpened;
+    verdict.replacePrompt = replacePrompt;
+    verdict.replaceConfirmLabel = replaceConfirmLabel;
+    verdict.replaceCancelKept = replaceCancelKept;
+    verdict.replaceCancelBytes = replaceCancelBytes;
+    verdict.replaceCancelMessage = replaceCancelMessage;
+    verdict.replaced = replaced;
+    verdict.replaceMessage = replaceMessage;
+    verdict.replaceCheck = replaceCheck;
     return verdict;
   } finally {
     if (el['dlg-sign'].open) el['dlg-sign'].close('cancel');
