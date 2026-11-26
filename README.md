@@ -100,19 +100,53 @@ restored. It is Windows-only and is not part of `npm run dist`, `selftest`, or
 `smoke`.
 
 To smoke-test a built installer without interacting with it, run the setup
-silently and fail on a nonzero exit or a new OmniPDF crash report:
+silently and verify its exit code, installed version, and new OmniPDF crash
+reports:
 
 ```bash
 npm run verify:installer -- --installer dist/1.2.4/OmniPDF-Setup-1.2.4.exe
 ```
 
-The check launches the setup with a literal `/S`, waits for it to exit, then
-compares Windows Error Reporting (WER) reports before and after the run. It
-fails if the installer exits nonzero or if a new OmniPDF report appears.
-`--runs <n>` repeats the install and `--wer-wait <seconds>` controls how long
-to wait for WER to publish a report. Close OmniPDF first; the check installs
-over the current per-user build and leaves it installed. It is Windows-only and
-is not part of `npm run dist`, `selftest`, or `smoke`.
+The default `install` mode launches the setup with a literal `/S`, waits for it
+to exit, then compares Windows Error Reporting (WER) reports before and after
+the run. It reads the installed `resources/app.asar` version (falling back to
+executable metadata) and fails if the installer exits nonzero, the installed
+version differs from the expected version, or a new OmniPDF report appears.
+The expected version comes from the installer filename (for example
+`OmniPDF-Setup-1.2.3.exe` expects 1.2.3); a filename without a version falls
+back to `package.json`, so checking an explicit older setup does not require an
+extra flag. `--runs <n>` repeats the install and version check, `--wer-wait
+<seconds>` controls how long to wait for WER to publish a report, and
+`--expect-version` overrides the expected version. Close OmniPDF first; install
+mode leaves the target installed.
+
+Clean uninstall mode installs and verifies the target, then runs its
+uninstaller silently and fails unless the install directory is removed:
+
+```bash
+npm run verify:installer -- --mode uninstall --installer dist/1.2.4/OmniPDF-Setup-1.2.4.exe
+```
+
+The uninstaller is discovered in the install directory; use `--uninstaller` to
+override it. A successful run leaves OmniPDF uninstalled.
+
+Upgrade mode installs `--from`, verifies that version, then installs
+`--installer` over it, verifies the target version, and checks both steps for
+new WER reports:
+
+```bash
+npm run verify:installer -- --mode upgrade \
+  --from dist/1.2.3/OmniPDF-Setup-1.2.3.exe \
+  --installer dist/1.2.4/OmniPDF-Setup-1.2.4.exe
+```
+
+The baseline version is parsed from the `--from` filename; use
+`--from-version` if it is not present. Upgrade mode leaves the target installed.
+All modes verify the normal per-user install directory
+(`%LOCALAPPDATA%\Programs\OmniPDF`). The one-click setup has no destination
+switch, so the check cannot install into a custom directory; there is no
+`--install-dir` option. All modes are Windows-only and are not part of
+`npm run dist`, `selftest`, or `smoke`.
 
 Git Bash rewrites a bare `/S` argument through MSYS path conversion to `S:/`,
 so the installer would run interactively instead of silently. To pass the
@@ -129,9 +163,10 @@ not affected by this conversion.
 If no WER report store is readable, the check prints a warning and reports
 "WER check unavailable" (a limited pass) instead of claiming the run was
 crash-free. `--wer-root <path>` (repeatable) scans a specific store instead of
-the system ones. `npm run test:installer` uses a temporary store and a stub
-installer to exercise the new-report failure path without writing to the real
-WER archive or installing OmniPDF.
+the system ones. `npm run test:installer` uses a temporary store and stub
+executables to exercise the new-report failure, clean run, missing-WER, clean
+uninstall, and upgrade paths without writing to the real WER archive or
+installing OmniPDF.
 
 ## Auto-updates
 
