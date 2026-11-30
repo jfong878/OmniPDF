@@ -683,10 +683,19 @@ function updateCurrentPage() {
   el['page-input'].value = String(best + 1);
 }
 
-function isVisible(node) {
-  const box = node.getBoundingClientRect();
+// Pages whose box is within one viewport height of the visible area. Every box
+// is read in a single pass with no style write in between, so a long document
+// costs one layout instead of one layout per page.
+function pagesNearViewport(active) {
+  const near = new Set();
   const view = el.viewer.getBoundingClientRect();
-  return box.bottom > view.top - 300 && box.top < view.bottom + 300;
+  for (const idx of active.pageOrder) {
+    const entry = active.pageEls.get(idx);
+    if (!entry) continue;
+    const box = entry.div.getBoundingClientRect();
+    if (box.bottom > view.top - 300 && box.top < view.bottom + 300) near.add(idx);
+  }
+  return near;
 }
 
 function captureAnchor(pageIndex, clientX, clientY) {
@@ -744,21 +753,18 @@ async function setScale(next, anchor) {
     entry.div.style.width = `${width}px`;
     entry.div.style.height = `${height}px`;
     const canvas = entry.div.querySelector('.page-canvas');
-    if (canvas) {
-      // Keep a visible page's bitmap while the replacement render is in
-      // flight; offscreen pages release theirs so zooming a long book does not
-      // accumulate full-resolution canvases.
-      if (!isVisible(entry.div)) {
-        if (canvas.width > 1) blankCanvas(canvas);
-      } else if (canvas.width <= 1) {
-        blankCanvas(canvas);
-      }
+    if (canvas && canvas.width <= 1) {
+      // A page that has no bitmap yet needs an opaque box, or the resized
+      // canvas would show as black until its render lands. Pages that still
+      // hold one keep it: stretching the old bitmap briefly is much better
+      // than flashing white, and it is released once the zoom settles.
+      blankCanvas(canvas);
     }
     clearPageError(entry);
     const textLayer = entry.div.querySelector('.text-layer');
-    if (textLayer) textLayer.innerHTML = '';
+    if (textLayer && textLayer.firstChild) textLayer.innerHTML = '';
     const searchLayer = entry.div.querySelector('.search-layer');
-    if (searchLayer) searchLayer.innerHTML = '';
+    if (searchLayer && searchLayer.firstChild) searchLayer.innerHTML = '';
   }
 
   await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -782,9 +788,19 @@ async function setScale(next, anchor) {
   scaleRenderTimer = setTimeout(() => {
     scaleRenderTimer = null;
     if (doc !== activeDoc) return;
+    // Re-measure once the new layout exists, then release the bitmaps of the
+    // pages the reader zoomed away from. Doing that per wheel tick was as
+    // expensive as the resize itself.
+    const settled = pagesNearViewport(activeDoc);
     for (const idx of activeDoc.pageOrder) {
       const entry = activeDoc.pageEls.get(idx);
-      if (entry && isVisible(entry.div)) renderPage(idx).catch(() => {});
+      if (!entry) continue;
+      if (settled.has(idx)) {
+        renderPage(idx).catch(() => {});
+        continue;
+      }
+      const canvas = entry.div.querySelector('.page-canvas');
+      if (canvas && canvas.width > 1) blankCanvas(canvas);
     }
     updateCurrentPage();
   }, 160);

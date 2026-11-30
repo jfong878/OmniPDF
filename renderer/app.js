@@ -285,6 +285,7 @@ function syncHistoryCurrent(s) {
   const previous = h.entries[h.index];
   snap.label = previous.label || 'Edit';
   snap.coalesceKey = previous.coalesceKey || null;
+  snap.droppedPlacement = previous.droppedPlacement || null;
   snap.time = Date.now();
   h.entries[h.index] = snap;
   updateHistoryButtons(s);
@@ -686,7 +687,7 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
   else if (history === 'sync') syncHistoryCurrent(s);
 }
 
-async function restoreHistory(s, targetIndex) {
+async function restoreHistory(s, targetIndex, options = {}) {
   const h = s && s.history;
   const snap = h && h.entries[targetIndex];
   if (!s || s.closed || !h || h.busy || !snap) return false;
@@ -716,6 +717,11 @@ async function restoreHistory(s, targetIndex) {
     s.formValues = { ...snap.formValues };
     s.nextId = snap.nextId;
     s.signDraft = snap.signDraft ? structuredClone(snap.signDraft) : null;
+    // Undoing a page delete that dropped a pending box brings the box back with
+    // the page; without one the box must not survive the restore.
+    if (!s.signDraft && options.placement && s.pageOrder.includes(options.placement.page)) {
+      s.signPlacement = structuredClone(options.placement);
+    }
     s.current = clamp(Number(snap.current) || 0, 0, Math.max(0, s.pageOrder.length - 1));
     s.drag = null;
     s.searchHits = [];
@@ -727,7 +733,9 @@ async function restoreHistory(s, targetIndex) {
 
     await buildPages(s);
     if (s.closed) return false;
+    if (s.signPlacement) await layoutPage(s, s.signPlacement.page);
     if (s === state) {
+      if (s.signPlacement) el['btn-sign'].classList.add('is-active');
       syncChrome(s);
       syncSignBars(s);
       scrollToPage(s, s.current);
@@ -744,7 +752,7 @@ async function undoDocument(s) {
   if (!s || s !== state || !h || h.busy || h.index <= 0) return;
   const entry = h.entries[h.index];
   try {
-    if (await restoreHistory(s, h.index - 1)) {
+    if (await restoreHistory(s, h.index - 1, { placement: entry.droppedPlacement })) {
       setMsg(`Back: undid ${entry.label || 'edit'}`);
     }
   } catch (err) {
@@ -3027,6 +3035,21 @@ function updateCurrentPage(s) {
   }
 }
 
+// Pages whose box is within one viewport height of the visible area. Every box
+// is read in a single pass with no style write in between, so a long document
+// costs one layout instead of one layout per page.
+function pagesNearViewport(s) {
+  const near = new Set();
+  const view = el.viewer.getBoundingClientRect();
+  for (const idx of s.pageOrder) {
+    const entry = s.pageEls.get(idx);
+    if (!entry) continue;
+    const box = entry.div.getBoundingClientRect();
+    if (box.bottom > view.top - 300 && box.top < view.bottom + 300) near.add(idx);
+  }
+  return near;
+}
+
 async function applyScale(s, focal = null) {
   if (!hasDoc(s) || s !== state || !s.pageEls.size) return;
   const oldScale = s.layoutScale || s.scale;
@@ -3065,22 +3088,18 @@ async function applyScale(s, focal = null) {
     entry.div.style.width = `${width}px`;
     entry.div.style.height = `${height}px`;
     const canvas = entry.div.querySelector('.page-canvas');
-    if (canvas) {
-      // Keep a visible page's old bitmap while the replacement render is in
-      // flight; stretching it briefly is much better than flashing a black or
-      // white page. Offscreen pages release theirs so zooming a long book does
-      // not accumulate full-resolution canvases.
-      if (!isVisible(entry.div)) {
-        if (canvas.width > 1) blankCanvas(canvas);
-      } else if (canvas.width <= 1) {
-        blankCanvas(canvas);
-      }
+    if (canvas && canvas.width <= 1) {
+      // A page that has no bitmap yet needs an opaque box, or the resized
+      // canvas would show as black until its render lands. Pages that still
+      // hold one keep it: stretching the old bitmap briefly is much better
+      // than flashing white, and it is released once the zoom settles.
+      blankCanvas(canvas);
     }
     clearPageError(entry);
     const textLayer = entry.div.querySelector('.text-layer');
-    if (textLayer) textLayer.innerHTML = '';
+    if (textLayer && textLayer.firstChild) textLayer.innerHTML = '';
     const searchLayer = entry.div.querySelector('.search-layer');
-    if (searchLayer) searchLayer.innerHTML = '';
+    if (searchLayer && searchLayer.firstChild) searchLayer.innerHTML = '';
   }
 
   s.layoutScale = nextScale;
@@ -3098,9 +3117,19 @@ async function applyScale(s, focal = null) {
   scaleRenderTimer = window.setTimeout(() => {
     scaleRenderTimer = null;
     if (s !== state || s.closed) return;
+    // Re-measure once the new layout exists, then release the bitmaps of the
+    // pages the reader zoomed away from. Doing that per wheel tick was as
+    // expensive as the resize itself.
+    const settled = pagesNearViewport(s);
     for (const idx of s.pageOrder) {
       const entry = s.pageEls.get(idx);
-      if (entry && isVisible(entry.div)) renderPage(s, idx).catch(() => {});
+      if (!entry) continue;
+      if (settled.has(idx)) {
+        renderPage(s, idx).catch(() => {});
+        continue;
+      }
+      const canvas = entry.div.querySelector('.page-canvas');
+      if (canvas && canvas.width > 1) blankCanvas(canvas);
     }
     updateCurrentPage(s);
   }, 160);
@@ -3375,12 +3404,6 @@ function onTouchEnd(ev) {
 
 function onTouchCancel(ev) {
   if (pinch) finishPinch(ev, true);
-}
-
-function isVisible(node) {
-  const box = node.getBoundingClientRect();
-  const view = el.viewer.getBoundingClientRect();
-  return box.bottom > view.top - 300 && box.top < view.bottom + 300;
 }
 
 async function fitWidth(s) {
@@ -3768,12 +3791,20 @@ async function deleteCurrent(s) {
   const pos = s.current;
   const idx = s.pageOrder[pos];
   const droppedDraft = Boolean(s.signDraft && s.signDraft.page === idx);
+  // A positioned but unconfirmed box lives on a page index too, and would
+  // otherwise keep pointing at the page that is going away.
+  const droppedPlacement =
+    s.signPlacement && s.signPlacement.page === idx ? structuredClone(s.signPlacement) : null;
   const entry = s.pageEls.get(idx);
   if (entry && s.io) s.io.unobserve(entry.div);
   s.pageOrder.splice(pos, 1);
   s.pageEls.delete(idx);
   s.selected = null;
   if (droppedDraft) s.signDraft = null;
+  if (droppedPlacement) {
+    s.signPlacement = null;
+    el['btn-sign'].classList.remove('is-active');
+  }
   const thumb = s.thumbEls.get(idx);
   if (thumb) thumb.remove();
   s.thumbEls.delete(idx);
@@ -3785,11 +3816,21 @@ async function deleteCurrent(s) {
   el['page-input'].max = String(s.pageOrder.length);
   scrollToPage(s, s.current);
   setDirty(s, true);
-  pushHistory(s, { label: droppedDraft ? 'Delete page and signature' : 'Delete page' });
+  const droppedSignature = droppedDraft || Boolean(droppedPlacement);
+  pushHistory(s, { label: droppedSignature ? 'Delete page and signature' : 'Delete page' });
+  // History snapshots carry a placed signature but not a pending box, so the
+  // entry the delete created keeps the box for the Back that restores the page.
+  if (droppedPlacement) {
+    const h = s.history;
+    const deleted = h && h.index >= 0 ? h.entries[h.index] : null;
+    if (deleted) deleted.droppedPlacement = droppedPlacement;
+  }
   setMsg(
     droppedDraft
       ? 'Page deleted — placed signature discarded'
-      : 'Page deleted — save to apply'
+      : droppedPlacement
+        ? 'Page deleted — signature box discarded'
+        : 'Page deleted — save to apply'
   );
 }
 
@@ -5863,6 +5904,52 @@ async function smokeAnnotationCheck(tab, savePath) {
   return verdict;
 }
 
+/* Shared by both signature placement-delete paths in the smoke test: the
+   seeded field and the real sign tool followed by the Delete page button.
+   Either way the box must clear with a status line, and one Back must restore
+   the page and the box together. */
+async function smokePlacementDelete(tab, idx, viaButton) {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  scrollToPage(tab, 0);
+  const placed = { ...tab.signPlacement.rect };
+  const pagesBefore = tab.pageOrder.length;
+  if (viaButton) {
+    el['btn-delete-page'].click();
+    // The page leaves the order synchronously, but the rebuild and the status
+    // line land later, so wait for the message before judging the result.
+    for (let i = 0; i < 160; i += 1) {
+      await wait(25);
+      if (el['status-msg'].textContent.includes('Page deleted')) break;
+    }
+  } else {
+    await deleteCurrent(tab);
+  }
+  const message = el['status-msg'].textContent;
+  const cleared =
+    !tab.signPlacement &&
+    tab.pageOrder.length === pagesBefore - 1 &&
+    !tab.pageOrder.includes(idx) &&
+    message.includes('signature box discarded');
+  const hidden = el['sign-place-bar'].hidden;
+  await undoDocument(tab);
+  // Undo rebuilds the pages, so lay the sign page out before looking for its
+  // box and bar rather than sleeping and hoping it rendered.
+  await layoutPage(tab, idx);
+  const signPage = tab.pageEls.get(idx);
+  const undone =
+    Boolean(tab.signPlacement) &&
+    tab.signPlacement.page === idx &&
+    tab.signPlacement.rect.x === placed.x &&
+    tab.signPlacement.rect.y === placed.y &&
+    tab.pageOrder.length === pagesBefore &&
+    tab.pageOrder.includes(idx) &&
+    el['status-msg'].textContent === 'Back: undid Delete page and signature' &&
+    Boolean(signPage && signPage.div.querySelector('.sign-target'));
+  const bar =
+    !el['sign-place-bar'].hidden && el['sign-place-confirm'].textContent === 'Add signature…';
+  return { message, cleared, hidden, undone, bar, check: cleared && hidden && undone && bar };
+}
+
 /* A placed signature stays draggable as a preview; Sign document applies the
    digital signature at that position, and Save only writes the result. */
 async function smokeSignatureDraftCheck(tab, savePath) {
@@ -5884,6 +5971,14 @@ async function smokeSignatureDraftCheck(tab, savePath) {
     tab.signPlacement = { page: idx, rect: { x: 120, y: 500, w: 220, h: 74 } };
     tab.signMode = false;
     await layoutPage(tab, idx);
+
+    // Deleting the page that holds the unconfirmed box must say so, and one
+    // Back must restore the page and the box together.
+    const seededDelete = await smokePlacementDelete(tab, idx, false);
+    const placementDeleteCheck = seededDelete.check;
+
+    // One Back restored the page, so the element captured above is stale.
+    entry = tab.pageEls.get(idx);
 
     const pending = confirmSignature(tab);
     let dialogOpened = false;
@@ -6012,12 +6107,23 @@ async function smokeSignatureDraftCheck(tab, savePath) {
     let committed = false;
     let commitMessage = '';
     if (dragCheck && discardUndone && barReady) {
+      const draftBytes = tab.bytes;
       el['sign-place-confirm'].click();
-      for (let i = 0; i < 120; i += 1) {
+      // openBytes swaps the bytes before it finishes rebuilding the pages and
+      // writes its final message, so wait for the whole commit boundary instead
+      // of reading a status line from the middle of the load.
+      const commitSettled = () =>
+        !tab.signing &&
+        tab.bytes !== draftBytes &&
+        pdfHasSignature(tab.bytes) &&
+        !tab.signDraft &&
+        tab.pageEls.size === tab.pageOrder.length &&
+        [...tab.pageEls.values()].every((entry) => entry.vp) &&
+        el['sign-place-bar'].hidden;
+      for (let i = 0; i < 120 && !commitSettled(); i += 1) {
         await wait(50);
-        if (pdfHasSignature(tab.bytes) && !tab.signDraft) break;
       }
-      committed = pdfHasSignature(tab.bytes) && !tab.signDraft;
+      committed = commitSettled();
       commitMessage = el['status-msg'].textContent;
     }
 
@@ -6101,9 +6207,54 @@ async function smokeSignatureDraftCheck(tab, savePath) {
       replaced &&
       replaceMessage.startsWith('Signed');
 
+    // The Delete page button must also drop a box placed with the real sign
+    // tool, so drive the tool and the button instead of seeding the field.
+    scrollToPage(tab, 0);
+    el['btn-sign'].click();
+    for (let i = 0; i < 40 && !tab.signMode; i += 1) await wait(25);
+    let toolPlaced = false;
+    if (tab.signMode) {
+      const toolEntry = tab.pageEls.get(idx);
+      const overlay = toolEntry.div.querySelector('.anno-layer');
+      const layer = overlay.getBoundingClientRect();
+      overlay.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 5,
+          pointerType: 'mouse',
+          isPrimary: true,
+          button: 0,
+          buttons: 1,
+          clientX: layer.left + layer.width / 2,
+          clientY: layer.top + Math.min(180, layer.height / 2),
+        })
+      );
+      for (let i = 0; i < 60 && !tab.signPlacement; i += 1) await wait(25);
+      toolPlaced = Boolean(tab.signPlacement && tab.signPlacement.page === idx && !tab.signDraft);
+    }
+    let toolDeleteMessage = '';
+    let toolDeleteCleared = false;
+    let toolDeleteHidden = false;
+    let toolDeleteUndone = false;
+    let toolDeleteBar = false;
+    let toolDeleted = false;
+    if (toolPlaced) {
+      const toolDelete = await smokePlacementDelete(tab, idx, true);
+      toolDeleteMessage = toolDelete.message;
+      toolDeleteCleared = toolDelete.cleared;
+      toolDeleteHidden = toolDelete.hidden;
+      toolDeleteUndone = toolDelete.undone;
+      toolDeleteBar = toolDelete.bar;
+      toolDeleted = toolDelete.check;
+    }
+    const toolPlacementCheck = toolPlaced && toolDeleted;
+
     verdict.ok =
       dragCheck &&
       pageDeleteCheck &&
+      toolPlacementCheck &&
+      placementDeleteCheck &&
       saveBlocked &&
       discardCleared &&
       discardClean &&
@@ -6131,6 +6282,19 @@ async function smokeSignatureDraftCheck(tab, savePath) {
     verdict.deleteBar = deleteBar;
     verdict.deleteMessage = deleteMessage;
     verdict.pageDeleteCheck = pageDeleteCheck;
+    verdict.placementDeleteCleared = seededDelete.cleared;
+    verdict.placementDeleteHidden = seededDelete.hidden;
+    verdict.placementDeleteUndone = seededDelete.undone;
+    verdict.placementDeleteBar = seededDelete.bar;
+    verdict.placementDeleteMessage = seededDelete.message;
+    verdict.placementDeleteCheck = placementDeleteCheck;
+    verdict.toolPlaced = toolPlaced;
+    verdict.toolDeleteMessage = toolDeleteMessage;
+    verdict.toolDeleteCleared = toolDeleteCleared;
+    verdict.toolDeleteHidden = toolDeleteHidden;
+    verdict.toolDeleteUndone = toolDeleteUndone;
+    verdict.toolDeleteBar = toolDeleteBar;
+    verdict.toolPlacementCheck = toolPlacementCheck;
     verdict.discardCleared = discardCleared;
     verdict.discardClean = discardClean;
     verdict.discardUndone = discardUndone;
