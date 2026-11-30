@@ -3,6 +3,18 @@
 All notable changes to OmniPDF are recorded here. Releases follow Semantic
 Versioning.
 
+## [1.2.5] - 2026-11-30
+
+### Fixed
+
+- Zooming a long PDF no longer stalls. The viewer measures page positions once
+  per zoom step instead of reading every page's layout mid-resize, so a
+  460-page book zooms in well under a second instead of several seconds. The
+  Chrome extension's viewer gets the same fix.
+- Deleting the page that holds a signature box placed before the sign dialog
+  now discards the box, says so in the status line, and one Back restores the
+  page and the box together, matching the placed-signature case.
+
 ## [1.2.4] - 2026-11-23
 
 ### Fixed
