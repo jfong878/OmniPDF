@@ -15,6 +15,7 @@ const MAX_CANVAS_SIDE = 8192;
 const MAX_PRINT_PIXELS = 12_000_000;
 const PRINT_DPI = 150;
 const EAGER_RENDER_LIMIT = 4;
+const THUMB_WIDTH = 146;
 const HISTORY_LIMIT = 40;
 const BUILD_TAG = 'build-12';
 
@@ -552,9 +553,21 @@ function syncChrome(s) {
 
 /* -------------------------------------------------------------- viewports */
 
+// The page's own /Rotate plus any in-app turns. The page view and the
+// thumbnail strip must use this exact value so they agree on orientation.
+function pageRotation(s, page, idx) {
+  return (((page.rotate + (s.rotations[idx] || 0)) % 360) + 360) % 360;
+}
+
+function setThumbAspect(thumb, vp) {
+  const canvas = thumb && thumb.querySelector('canvas');
+  if (!canvas) return;
+  canvas.style.aspectRatio = `${Math.max(1, vp.width)} / ${Math.max(1, vp.height)}`;
+}
+
 async function getViewport(s, idx, scale = s.scale) {
   const page = await s.pdf.getPage(idx + 1);
-  const rotation = (((page.rotate + (s.rotations[idx] || 0)) % 360) + 360) % 360;
+  const rotation = pageRotation(s, page, idx);
   // Each page uses its own width factor so mixed Letter/A4/scan pages all
   // occupy the same on-screen width at every document zoom level.
   const native = page.getViewport({ scale: 1, rotation });
@@ -832,8 +845,7 @@ async function buildPages(s) {
     // Reserve the page's real aspect ratio before its bitmap exists. Otherwise
     // every thumbnail starts at the canvas default ratio and grows when it
     // renders, reflowing the strip and pushing the active page out of view.
-    thumb.querySelector('canvas').style.aspectRatio =
-      `${Math.max(1, vp.width)} / ${Math.max(1, vp.height)}`;
+    setThumbAspect(thumb, vp);
     thumb.addEventListener('click', () => scrollToPage(s, pos));
     el.thumbs.appendChild(thumb);
     s.thumbEls.set(idx, thumb);
@@ -857,27 +869,46 @@ async function buildPages(s) {
 }
 
 async function renderThumbs(s) {
+  if (s !== state || s.closed) return;
   // Render the page the reader is on first, so the navigator shows the right
   // thumbnail immediately even when a long document's strip is still filling.
+  const run = (s.thumbRun = (s.thumbRun || 0) + 1);
   const activeIdx = s.pageOrder[s.current];
   const order = activeIdx == null
     ? s.pageOrder.slice()
     : [activeIdx, ...s.pageOrder.filter((idx) => idx !== activeIdx)];
   for (const idx of order) {
-    if (s !== state || s.closed) return;
+    if (s !== state || s.closed || run !== s.thumbRun) return;
     const thumb = s.thumbEls.get(idx);
     if (!thumb || thumb.dataset.done === '1') continue;
     try {
       const page = await s.pdf.getPage(idx + 1);
-      const base = page.getViewport({ scale: 1 });
-      const rotation = (((page.rotate + (s.rotations[idx] || 0)) % 360) + 360) % 360;
-      const scale = 146 / Math.max(base.width, 1);
+      if (s !== state || s.closed || run !== s.thumbRun) return;
+      if (s.thumbEls.get(idx) !== thumb) continue;
+      const rotation = pageRotation(s, page, idx);
+      const base = page.getViewport({ scale: 1, rotation });
+      const scale = THUMB_WIDTH / Math.max(base.width, 1);
       const vp = page.getViewport({ scale, rotation });
-      const canvas = thumb.querySelector('canvas');
-      canvas.width = Math.max(1, Math.floor(vp.width));
-      canvas.height = Math.max(1, Math.floor(vp.height));
-      await page.render({ canvasContext: canvas.getContext('2d'), canvas, viewport: vp }).promise;
-      thumb.dataset.done = '1';
+      // Decode into a detached canvas. A rotation or a newer strip run can
+      // land while this thumbnail decodes; the stale bitmap must never reach
+      // the strip or mark the thumbnail done.
+      const offscreen = document.createElement('canvas');
+      offscreen.width = Math.max(1, Math.floor(vp.width));
+      offscreen.height = Math.max(1, Math.floor(vp.height));
+      try {
+        await page.render({ canvasContext: offscreen.getContext('2d'), canvas: offscreen, viewport: vp }).promise;
+        if (s !== state || s.closed || run !== s.thumbRun) return;
+        if (s.thumbEls.get(idx) !== thumb || pageRotation(s, page, idx) !== rotation) continue;
+        const canvas = thumb.querySelector('canvas');
+        canvas.width = offscreen.width;
+        canvas.height = offscreen.height;
+        canvas.getContext('2d').drawImage(offscreen, 0, 0);
+        setThumbAspect(thumb, vp);
+        thumb.dataset.done = '1';
+      } finally {
+        offscreen.width = 1;
+        offscreen.height = 1;
+      }
       if (s === state && idx === activeIdx) revealThumb(s);
     } catch {
       /* non-fatal */
@@ -991,7 +1022,7 @@ async function doRenderPage(s, idx) {
     }
     return;
   }
-  const rotation = (((page.rotate + (s.rotations[idx] || 0)) % 360) + 360) % 360;
+  const rotation = pageRotation(s, page, idx);
   const native = page.getViewport({ scale: 1, rotation });
   const widthScale = s.pageWidth ? s.pageWidth / Math.max(1, native.width) : 1;
   const effectiveScale = s.scale * widthScale;
@@ -2745,7 +2776,7 @@ async function extractCurrent(s) {
 
 async function rasterize(s, idx, scale, lang) {
   const page = await s.pdf.getPage(idx + 1);
-  const rotation = (((page.rotate + (s.rotations[idx] || 0)) % 360) + 360) % 360;
+  const rotation = pageRotation(s, page, idx);
   const vp = page.getViewport({ scale, rotation });
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.floor(vp.width));
@@ -3769,6 +3800,12 @@ async function rotateCurrent(s) {
   if (thumb) thumb.dataset.done = '0';
   const vp = await getViewport(s, idx);
   if (s !== state) return;
+  if (thumb) {
+    setThumbAspect(thumb, vp);
+    // Redraw the thumbnail now so it matches the rotated page view without
+    // waiting for a scroll or a later strip refresh.
+    renderThumbs(s).catch(() => {});
+  }
   if (entry) {
     entry.baseW = s.pageWidth || vp.width / s.scale;
     entry.baseH = vp.height / s.scale;
@@ -3978,7 +4015,7 @@ async function collectDocumentProperties(s) {
   try {
     const idx = s.pageOrder[s.current] ?? s.pageOrder[0];
     const page = await s.pdf.getPage(idx + 1);
-    const rotation = (((page.rotate + (s.rotations[idx] || 0)) % 360) + 360) % 360;
+    const rotation = pageRotation(s, page, idx);
     const vp = page.getViewport({ scale: 1, rotation });
     pageSize = `${Math.round(vp.width)} × ${Math.round(vp.height)} pt`;
   } catch {
