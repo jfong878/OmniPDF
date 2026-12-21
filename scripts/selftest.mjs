@@ -349,5 +349,235 @@ console.log('\n[7] recent files');
   check('recent list can be cleared', recent.list(dir).length === 0);
 }
 
+console.log('\n[8] thumbnail fit');
+{
+  const thumbFit = await import('../renderer/thumb-fit.js');
+  const { readPageBoxes } = require('../src/core/pageinfo');
+  const {
+    THUMB_BOX_WIDTH,
+    THUMB_MAX_HEIGHT,
+    THUMB_MIN_HEIGHT,
+    thumbPixelRatio,
+    rotatedBoxDimensions,
+    planThumbFit,
+    containRect,
+  } = thumbFit;
+
+  check(
+    'display scale is clamped to 1x..2x',
+    thumbPixelRatio(1) === 1 &&
+      thumbPixelRatio(1.25) === 1.25 &&
+      thumbPixelRatio(1.5) === 1.5 &&
+      thumbPixelRatio(2) === 2 &&
+      thumbPixelRatio(3) === 2 &&
+      thumbPixelRatio(0.75) === 1 &&
+      thumbPixelRatio(NaN) === 1
+  );
+
+  // Wide grid: tiny, huge, very tall, very wide, ultra-wide, ultra-tall and
+  // odd shapes at every /Rotate and every supported display scale. Every
+  // thumbnail must fit: bitmap within limits, page viewport inside the
+  // bitmap, box height clamped, contain rect inside, page ratio kept.
+  const shapes = [
+    [1, 1],
+    [36, 36],
+    [144, 72],
+    [612, 792],
+    [595, 842],
+    [1500, 1500],
+    [3000, 4000],
+    [300, 2400],
+    [2400, 300],
+    [1200, 60],
+    [60, 1200],
+    [500, 50000],
+    [50000, 500],
+    [10000, 1],
+    [1, 10000],
+  ];
+  const fitProblems = [];
+  let cells = 0;
+  for (const [pw, ph] of shapes) {
+    for (const rot of [0, 90, 180, 270]) {
+      for (const dpr of [1, 1.25, 1.5, 2]) {
+        cells += 1;
+        const dims = rotatedBoxDimensions([0, 0, pw, ph], rot, 1);
+        const plan = planThumbFit(dims.width, dims.height, dpr);
+        const issues = [];
+        const maxW = Math.floor(THUMB_BOX_WIDTH * dpr);
+        const maxH = Math.floor(THUMB_MAX_HEIGHT * dpr);
+        if (
+          !(
+            plan.bitmapWidth >= 1 &&
+            plan.bitmapHeight >= 1 &&
+            plan.bitmapWidth <= maxW &&
+            plan.bitmapHeight <= maxH
+          )
+        ) {
+          issues.push('bitmap limits');
+        }
+        if (
+          !(
+            plan.viewportWidth > 0 &&
+            plan.viewportHeight > 0 &&
+            plan.viewportWidth <= plan.bitmapWidth + 1e-6 &&
+            plan.viewportHeight <= plan.bitmapHeight + 1e-6
+          )
+        ) {
+          issues.push(
+            `clipped vp ${plan.viewportWidth.toFixed(2)}x${plan.viewportHeight.toFixed(2)} > ${plan.bitmapWidth}x${plan.bitmapHeight}`
+          );
+        }
+        if (!(Math.abs(plan.viewportWidth / plan.viewportHeight - plan.aspect) <= plan.aspect * 1e-6)) {
+          issues.push('viewport ratio');
+        }
+        if (!(plan.boxHeight >= THUMB_MIN_HEIGHT - 1e-6 && plan.boxHeight <= THUMB_MAX_HEIGHT + 1e-6)) {
+          issues.push('box clamp');
+        }
+        const rect = containRect(plan.bitmapWidth, plan.bitmapHeight, plan.boxWidth, plan.boxHeight);
+        if (!(rect.fits && rect.width > 0 && rect.height > 0)) issues.push('contain rect');
+        // The whole-page bitmap keeps the page ratio up to whole-pixel
+        // rounding, for shapes whose short side is tall enough to resolve it.
+        const shortSide = Math.min(plan.bitmapWidth, plan.bitmapHeight);
+        const longSide = Math.max(plan.bitmapWidth, plan.bitmapHeight);
+        const aspect = plan.aspect;
+        const tol = aspect * (0.6 / shortSide + 0.6 / longSide) + 0.002;
+        if (
+          aspect >= 1 / 60 &&
+          aspect <= 60 &&
+          !(Math.abs(plan.bitmapWidth / plan.bitmapHeight - aspect) <= tol)
+        ) {
+          issues.push('bitmap ratio');
+        }
+        if (issues.length) fitProblems.push(`${pw}x${ph} r${rot} @${dpr}x: ${issues.join(', ')}`);
+      }
+    }
+  }
+  check(
+    `thumbnail fit holds for ${cells} size/rotation/scale combinations`,
+    fitProblems.length === 0,
+    fitProblems.slice(0, 3).join(' | ')
+  );
+
+  const letter = planThumbFit(612, 792, 1);
+  const letter2x = planThumbFit(612, 792, 2);
+  const ultraWide = planThumbFit(1200, 60, 1);
+  const ultraTall = planThumbFit(60, 1200, 1.5);
+  check(
+    'letter thumbnail keeps the page ratio',
+    Math.abs(letter.bitmapWidth / letter.bitmapHeight - 612 / 792) < 0.01 &&
+      Math.abs(letter.boxHeight - 189) < 1 &&
+      letter.viewportHeight <= letter.bitmapHeight
+  );
+  check(
+    '2x display scale enlarges the bitmap within limits',
+    letter2x.bitmapWidth > letter.bitmapWidth &&
+      letter2x.bitmapWidth <= 292 &&
+      letter2x.bitmapHeight <= 400 &&
+      letter2x.viewportHeight <= letter2x.bitmapHeight
+  );
+  check(
+    'ultra-wide page gets the minimum box height and fits',
+    ultraWide.boxHeight === THUMB_MIN_HEIGHT &&
+      ultraWide.bitmapWidth <= THUMB_BOX_WIDTH &&
+      ultraWide.viewportWidth <= ultraWide.bitmapWidth + 1e-6
+  );
+  check(
+    'ultra-tall page is capped at the maximum box height and fits',
+    ultraTall.boxHeight === THUMB_MAX_HEIGHT &&
+      ultraTall.bitmapHeight <= Math.floor(THUMB_MAX_HEIGHT * 1.5) &&
+      ultraTall.viewportHeight <= ultraTall.bitmapHeight + 1e-6
+  );
+  check(
+    'rotation swaps the display axes and applies UserUnit',
+    rotatedBoxDimensions([0, 0, 612, 792], 90, 1).width === 792 &&
+      rotatedBoxDimensions([0, 0, 612, 792], 270, 1).height === 612 &&
+      rotatedBoxDimensions([0, 0, 612, 792], 180, 1).width === 612 &&
+      rotatedBoxDimensions([0, 0, 300, 400], 90, 2).width === 800
+  );
+  check(
+    'reversed box corners are normalized',
+    rotatedBoxDimensions([612, 792, 0, 0], 0, 1).width === 612 &&
+      rotatedBoxDimensions([612, 792, 0, 0], 0, 1).height === 792
+  );
+  const broken = planThumbFit(0, -5, 1);
+  const brokenNaN = planThumbFit(NaN, Infinity, 1);
+  check(
+    'invalid page sizes fall back instead of clipping',
+    broken.viewportWidth <= broken.bitmapWidth &&
+      broken.viewportHeight <= broken.bitmapHeight &&
+      broken.bitmapWidth >= 1 &&
+      brokenNaN.viewportWidth <= brokenNaN.bitmapWidth &&
+      brokenNaN.bitmapHeight >= 1
+  );
+
+  // object-fit: contain geometry: a bitmap with a rounded ratio stays fully
+  // visible and centered inside a box of another shape.
+  const contain = containRect(219, 11, 146, 28);
+  const contained = containRect(7, 200, 146, 200);
+  check(
+    'contain rect keeps the whole bitmap inside the box',
+    contain.fits &&
+      contained.fits &&
+      contain.width <= 146 &&
+      contain.height <= 28 &&
+      Math.abs(contain.width / contain.height - 219 / 11) < 1e-6 &&
+      Math.abs(contain.x * 2 + contain.width - 146) < 1e-6 &&
+      Math.abs(contain.y * 2 + contain.height - 28) < 1e-6
+  );
+
+  // Main-process page box reader: full MediaBox even with a CropBox, shifted
+  // boxes, inherited boxes and unusual sizes.
+  const boxesDoc = await PDFDocument.create();
+  const boxesShapes = [
+    [0, 0, 612, 792, [150, 150, 462, 642]],
+    [0, 0, 36, 36, null],
+    [0, 0, 300, 2400, null],
+    [0, 0, 2400, 300, null],
+    [50, 80, 662, 872, null],
+  ];
+  for (const [x0, y0, x1, y1, crop] of boxesShapes) {
+    const page = boxesDoc.addPage([x1 - x0, y1 - y0]);
+    if (x0 || y0) page.setMediaBox(x0, y0, x1 - x0, y1 - y0);
+    if (crop) page.setCropBox(crop[0], crop[1], crop[2] - crop[0], crop[3] - crop[1]);
+  }
+  const inheritedPage = boxesDoc.addPage([500, 700]);
+  inheritedPage.node.delete(PDFName.of('MediaBox'));
+  boxesDoc.catalog.Pages().set(PDFName.of('MediaBox'), boxesDoc.context.obj([0, 0, 500, 700]));
+  const boxesBytes = await boxesDoc.save();
+  const boxes = await readPageBoxes(boxesBytes);
+  const boxEq = (a, b) =>
+    Array.isArray(a) && Array.isArray(b) && a.length === 4 && a.every((v, i) => Math.abs(v - b[i]) < 0.01);
+  check('page box reader returns one box per page', boxes.length === 6, String(boxes.length));
+  check(
+    'CropBox page reports the full MediaBox',
+    boxEq(boxes[0].mediaBox, [0, 0, 612, 792]) && boxEq(boxes[0].cropBox, [150, 150, 462, 642]),
+    JSON.stringify(boxes[0])
+  );
+  check(
+    'tiny and extreme page boxes are read exactly',
+    boxEq(boxes[1].mediaBox, [0, 0, 36, 36]) &&
+      boxEq(boxes[2].mediaBox, [0, 0, 300, 2400]) &&
+      boxEq(boxes[3].mediaBox, [0, 0, 2400, 300])
+  );
+  check(
+    'shifted MediaBox keeps its origin',
+    boxEq(boxes[4].mediaBox, [50, 80, 662, 872]),
+    JSON.stringify(boxes[4])
+  );
+  check(
+    'inherited MediaBox is resolved',
+    boxEq(boxes[5].mediaBox, [0, 0, 500, 700]),
+    JSON.stringify(boxes[5])
+  );
+  let badBoxes = null;
+  try {
+    await readPageBoxes(Buffer.from('%PDF-1.4 not a real pdf'));
+  } catch (error) {
+    badBoxes = error;
+  }
+  check('unreadable PDF rejects so the viewer can fall back', Boolean(badBoxes));
+}
+
 console.log(`\n${failures === 0 ? 'ALL CHECKS PASSED' : `${failures} CHECK(S) FAILED`}`);
 process.exit(failures === 0 ? 0 : 1);

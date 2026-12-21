@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('omnipdf', {
   savePosition: (payload) => ipcRenderer.invoke('recent:position', payload),
   clearRecent: () => ipcRenderer.invoke('recent:clear'),
   edit: (payload) => ipcRenderer.invoke('core:edit', payload),
+  pageBoxes: (payload) => ipcRenderer.invoke('core:pageBoxes', payload),
   sign: (payload) => ipcRenderer.invoke('core:sign', payload),
   ocr: (payload) => ipcRenderer.invoke('core:ocr', payload),
   extract: (payload) => ipcRenderer.invoke('core:extract', payload),
@@ -58,6 +59,9 @@ contextBridge.exposeInMainWorld('omnipdf', {
   },
   // Real input for the smoke suite; absent from normal app runs.
   ...(SMOKE
-    ? { smokeKey: (key) => ipcRenderer.invoke('smoke:key', key) }
+    ? {
+        smokeKey: (key) => ipcRenderer.invoke('smoke:key', key),
+        smokeResize: (width, height) => ipcRenderer.invoke('smoke:resize', width, height),
+      }
     : {}),
 });

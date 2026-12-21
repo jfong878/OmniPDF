@@ -3,6 +3,56 @@
 All notable changes to OmniPDF are recorded here. Releases follow Semantic
 Versioning.
 
+## [1.2.6] - 2026-12-01
+
+### Fixed
+
+- Every thumbnail now shows the whole page, for any PDF: pages with /Rotate 90,
+  180 or 270 (or an inherited /Rotate), tiny or huge MediaBox and CropBox
+  sizes, very tall or very wide pages, mixed page sizes, shifted or inherited
+  MediaBox entries, /UserUnit and CropBox pages all draw the full rotated
+  MediaBox in the strip. The fit is recomputed from the page's real rotated
+  size on every render, in-app rotation, window resize and display scale
+  change (1x to 2x), never inherits the main view zoom, and is guarded in CSS
+  (page aspect ratio plus height limits and object-fit: contain) so a bitmap
+  can never be clipped or cropped to the CropBox. Plain `npm run smoke` now
+  checks a 48-page size/rotation/crop grid, zoom, window resize and rebuild,
+  and `npm run selftest` checks 240 fit combinations and the page-box reader;
+  either run fails loudly if a thumbnail is clipped or zoomed.
+- Zooming a long PDF no longer blanks the pages just outside the viewport.
+  After a burst of zoom clicks the deferred bitmap release blanked every page
+  outside a 300 px band, including the pages the pre-render margin keeps
+  ready, so scrolling one page could land on a 1x1 canvas for seconds. The
+  release now keeps every page in the pre-render margin, never blanks a page
+  that is on screen, and stops instead of blanking anything if the reader
+  scrolls while it runs. The Chrome extension's viewer gets the same fix.
+- A page the release has already blanked shows its thumbnail the moment it is
+  scrolled or jumped to, instead of a white 1x1 canvas until the full render
+  lands. Jumping ten pages after zooming out measured six blank pages for 2.9
+  seconds before this; the thumbnail appears at once and the full render
+  replaces it. A page that has never been painted gets the same preview, since
+  the viewer now tracks whether a page actually holds a bitmap instead of
+  guessing from the canvas size.
+- The zoom-settle band is computed from the viewer's scroll offset and each
+  page's cached position, not with a rectangle read for every page: at 1,024
+  pages the old check forced two synchronous layout passes on every zoom.
+- The settled refresh renders the pages the reader can see first, then works
+  outward, so a page on screen is never queued behind the pages above it. Each
+  zoom step also stops re-blanking the ~1,000 already-blank canvases, which
+  was one canvas reset per page per step.
+- Page renders now preempt the thumbnail strip. Decoding every thumbnail of a
+  1,024-page book up front starved the pages the reader was waiting for, so a
+  page could stay blank for seconds even when the release had treated it
+  correctly. The strip pauses while a page is rendering, bounded so a stuck
+  render cannot stop it.
+- The page navigator now follows a scroll as it happens. A long scroll kept
+  resetting the trailing timer that tracked the current page, so the page
+  number and the strip stayed on the old page until the reader paused. The
+  strip also scrolls to the current page before it refills its window, which
+  can take a second per thumbnail, and a scroll that kept moving restarted
+  that refill before it reached the strip. Scrolling the strip itself keeps it
+  under the reader's control for a moment, instead of pulling it back.
+
 ## [1.2.5] - 2026-11-30
 
 ### Fixed

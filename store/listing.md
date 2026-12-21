@@ -52,7 +52,7 @@ View PDF files, including Gmail attachments, in a touch-friendly Chrome tab.
 - **scripting:** Injects the attachment button into Gmail tabs that were already
   open when the extension was installed.
 - **storage:** Transfers the selected Gmail attachment from the content script
-  to the viewer.
+  to the viewer and keeps the local diagnostics log of recent failures.
 - **unlimitedStorage:** The temporary transfer can contain a PDF up to 48 MB,
   which is larger than Chrome's normal extension-storage quota.
 - **https://mail.google.com/***: Finds PDF attachment links and fetches the
@@ -70,9 +70,11 @@ policy is required only for local PDF.js rendering.
 The extension handles data locally but does not collect or transmit it.
 
 - **Website content:** Yes, locally. It reads Gmail attachment links and the
-  page content needed to display the selected PDF.
+  page content needed to display the selected PDF, and keeps a local
+  diagnostics log of recent failures.
 - **Personal communications:** Yes, locally. The selected Gmail attachment is
-  personal content and is processed only when the user opens it.
+  personal content and is processed only when the user opens it; a failed
+  transfer can leave its filename in the local diagnostics log.
 - **All other categories:** No.
 
 Certifications:

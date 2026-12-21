@@ -1,6 +1,6 @@
 # OmniPDF for Chrome Privacy Policy
 
-Last updated: November 12, 2026
+Last updated: December 16, 2026
 
 OmniPDF for Chrome is a local PDF viewer. It opens PDFs selected from your
 computer and PDF attachments from Gmail in a Chrome tab. The extension is
@@ -17,10 +17,14 @@ When you use the Gmail integration, the extension handles:
 When you open a local PDF, it handles only the file you choose and the page
 content needed to display it.
 
+For Gmail attachments, local PDFs, and the viewer, the extension also keeps a
+local diagnostics log of recent failures, described below.
+
 ## How the data is used
 
-The extension uses this data only to display the PDF you selected and to support
-the viewer's navigation, search, zoom, print, and download features.
+The extension uses this data only to display the PDF you selected, to support
+the viewer's navigation, search, zoom, print, and download features, and to show
+recent failure details in the local diagnostics panel.
 
 For Gmail attachments, the PDF bytes are encoded temporarily into
 `chrome.storage.local` under a `pending:` key. The viewer removes that key when
@@ -32,14 +36,25 @@ The extension requests the Gmail attachment from `mail.google.com` using the
 browser's existing signed-in Gmail session. It does not read, copy, or store
 Gmail cookies, passwords, or authentication tokens.
 
+The extension keeps a local diagnostics log of recent Gmail attachment, local
+file, and viewer failures in `chrome.storage.local`. An entry can hold the
+failure stage, error message, time, source, filename, HTTP status, byte count,
+elapsed time, and the Gmail attachment URL stripped to its host and path with
+only the `attid`, `view`, and `disp` query values. The log holds at most 25
+entries and is never sent anywhere. It stays on the device until the user
+clears the log in the extension popup or removes the extension; the popup's
+copy button puts the text on the clipboard only when the user chooses it.
+
 ## Collection, sharing, and retention
 
 OmniPDF for Chrome does not collect, transmit, sell, rent, or share user data.
 It has no analytics, telemetry, advertising, or crash-reporting service. No
 person reads your PDFs or Gmail content through this extension.
 
-Data stays on your device and is retained only for the temporary handoff
-described above. You can remove all extension data at any time by removing the
+Data stays on your device. Pending Gmail transfer bytes are removed when the
+viewer starts, and transfers older than ten minutes are cleaned up when the
+extension starts. The diagnostics log stays until the user clears it or removes
+the extension. You can remove all extension data at any time by removing the
 extension from Chrome.
 
 ## Permissions
@@ -49,7 +64,7 @@ extension from Chrome.
 - **`scripting`** injects the Gmail attachment button into a Gmail tab that was
   already open when the extension was installed.
 - **`storage`** holds the temporary attachment handoff between the Gmail tab
-  and the viewer.
+  and the viewer, and the local diagnostics log.
 - **`unlimitedStorage`** allows that handoff to hold a PDF larger than Chrome's
   normal extension-storage quota, up to the extension's 48 MB attachment limit.
 - **`https://mail.google.com/*`** lets the extension find PDF attachment links

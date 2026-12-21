@@ -1,9 +1,29 @@
 name: Release OmniPDF
 
+# This workflow is the only owner of a release's assets and notes. It builds
+# the installer from the tagged commit, takes the notes from that same commit's
+# CHANGELOG section, waits for CI to pass on that commit, then uploads the
+# installer, its blockmap and latest.yml with --clobber.
+#
+# The upload always happens on a draft release. The three assets are downloaded
+# again and compared with the build before the release is published, so the
+# feed and the installer it names cannot disagree.
+#
+# A release published by hand starts this workflow too and is taken back to
+# draft at once, so a wrong hand upload is not served while the build runs. A
+# note edit starts it too, but that release stays live until the build and CI
+# are done and its assets are about to be replaced. A publish made with
+# GITHUB_TOKEN does not trigger workflow runs, so the workflow's own publish
+# starts no second run.
+
 on:
   push:
     tags:
       - 'v*'
+  release:
+    # Only a hand publish is quarantined before the build. Every other release
+    # action, such as a note edit, stays live until the asset swap.
+    types: [published, edited]
   workflow_dispatch:
     inputs:
       tag:
@@ -13,24 +33,55 @@ on:
 
 permissions:
   contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: windows-latest
-    timeout-minutes: 30
+    # The build takes a few minutes, and the job also waits for CI on the same
+    # commit (at most 20 minutes) before it uploads.
+    timeout-minutes: 45
     env:
-      # Manual runs start from a branch, so the tag is supplied by the input;
-      # tag pushes keep using the tag that triggered the run.
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      # A manual run takes the tag from its input, a hand-published release
+      # takes the tag from the release, and a tag push uses the tag itself.
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Check out source
+      - name: Check out the tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}
+          # Tags are needed to decide whether this tag is the newest one, and
+          # therefore whether its release may become "latest".
+          fetch-depth: 0
+
+      # A hand publish is served until this run replaces it. Take it out of
+      # service before anything slow runs, so a wrong hand upload cannot keep
+      # serving while the build and the CI wait run. An edit of the notes is
+      # not a hand publish: that release stays live until the build and CI are
+      # done and its assets are about to be replaced.
+      - name: Quarantine a hand-published release
+        if: ${{ github.event_name == 'release' && github.event.action == 'published' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+              gh release edit "$RELEASE_TAG" --draft
+              echo "Moved $RELEASE_TAG to draft until this run verifies its build."
+            fi
+          fi
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -41,75 +92,169 @@ jobs:
       - name: Run core tests
         run: npm run selftest
 
-      - name: Verify tag matches package version
-        shell: bash
+      - name: Verify the tag, version and commit match
         run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag $RELEASE_TAG is not v<major>.<minor>.<patch>; it is not a release tag." >&2
+            exit 1
+          fi
           version="$(node -p "require('./package.json').version")"
           if [ "v$version" != "$RELEASE_TAG" ]; then
             echo "Tag $RELEASE_TAG does not match package version $version" >&2
             exit 1
           fi
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$RELEASE_TAG^{commit}")" ]; then
+            echo "Checked-out commit is not the commit the tag points at" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Build unsigned installer
-        shell: bash
+      - name: Derive release notes from CHANGELOG
+        run: |
+          set -euo pipefail
+          node scripts/release-notes.mjs "$RELEASE_VERSION" --out release-notes.md
+          test -s release-notes.md
+          cat release-notes.md
+
+      # Optional code signing: electron-builder signs the installer when the
+      # repository secrets CSC_LINK and CSC_KEY_PASSWORD are set, and builds an
+      # unsigned installer when they are empty.
+      - name: Build installer
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: npm run dist
 
       - name: Verify updater assets
-        shell: bash
-        run: |
-          version="${RELEASE_TAG#v}"
-          test -s "dist/OmniPDF-Setup-${version}.exe"
-          test -s "dist/OmniPDF-Setup-${version}.exe.blockmap"
-          test -s "dist/latest.yml"
-          grep -q "^version: ${version}$" dist/latest.yml
-          grep -q "url: OmniPDF-Setup-${version}.exe" dist/latest.yml
+        run: node scripts/verify-release-assets.mjs "$RELEASE_VERSION"
 
-      - name: Publish release
-        shell: bash
+      - name: Wait for CI to pass on the tagged commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          assets=(
-            "dist/OmniPDF-Setup-${version}.exe"
-            "dist/OmniPDF-Setup-${version}.exe.blockmap"
-            "dist/latest.yml"
-          )
-          # Re-tagging an already-published version must not fail the run, and a
-          # published release's bytes are immutable: fill in missing assets and
-          # never overwrite the verified installer, blockmap or feed.
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
-            if [ "$is_draft" = "true" ]; then
-              echo "Release $RELEASE_TAG is a draft; completing it before publishing."
+          sha="$(git rev-parse HEAD)"
+          deadline=$((SECONDS + 1200))
+          while true; do
+            # gh prints nothing when the query has no run yet.
+            line="$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=1" \
+              --jq '.workflow_runs[0] // empty | "\(.status) \(.conclusion // "-") \(.html_url)"' \
+              2>/dev/null || true)"
+            if [ -z "$line" ]; then
+              echo "CI has no run for $sha yet; waiting."
             else
-              echo "Release $RELEASE_TAG already exists; verifying assets."
-            fi
-            present="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
-            for asset in "${assets[@]}"; do
-              name="$(basename "$asset")"
-              if grep -Fxq "$name" <<<"$present"; then
-                echo "asset-present $name"
-              else
-                echo "asset-missing $name; uploading"
-                gh release upload "$RELEASE_TAG" "$asset"
+              read -r status conclusion url <<<"$line"
+              echo "CI $status (conclusion ${conclusion}) $url"
+              if [ "$status" = "completed" ]; then
+                if [ "$conclusion" = "success" ]; then
+                  echo "CI is green on $sha."
+                  break
+                fi
+                echo "CI concluded $conclusion on $sha; not publishing." >&2
+                exit 1
               fi
-            done
-            # An unfinished draft would exit 0 while the feed still points at the
-            # previous version, so publish it instead of treating it as done.
-            if [ "$is_draft" = "true" ]; then
-              gh release edit "$RELEASE_TAG" --draft=false --title "OmniPDF $version"
-              echo "release-published $RELEASE_TAG (draft completed)"
-            else
-              gh release edit "$RELEASE_TAG" --title "OmniPDF $version"
-              echo "release-ready $RELEASE_TAG (existing)"
             fi
-            exit 0
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "CI did not pass on $sha within 20 minutes; not publishing." >&2
+              exit 1
+            fi
+            sleep 20
+          done
+
+      # This is the only point where a live release goes offline for a note
+      # edit: the build and the CI wait have finished, and the draft covers
+      # the asset upload and its verification until the release is published
+      # again.
+      - name: Upload the build to a draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+              gh release edit "$RELEASE_TAG" --draft
+              echo "Moved $RELEASE_TAG to draft while its assets are replaced."
+            fi
+          else
+            gh release create "$RELEASE_TAG" \
+              --title "OmniPDF $version" \
+              --notes-file release-notes.md \
+              --draft
           fi
-          gh release create "$RELEASE_TAG" \
+          # Clobbering replaces a hand upload with this build. The release is a
+          # draft, so nobody is served the files while they upload.
+          gh release upload "$RELEASE_TAG" \
+            "dist/OmniPDF-Setup-${version}.exe" \
+            "dist/OmniPDF-Setup-${version}.exe.blockmap" \
+            "dist/latest.yml" \
+            --clobber
+
+      - name: Verify the uploaded assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+          verify_dir="$(mktemp -d)"
+          for name in \
+            "OmniPDF-Setup-${version}.exe" \
+            "OmniPDF-Setup-${version}.exe.blockmap" \
+            "latest.yml"; do
+            gh release download "$RELEASE_TAG" --pattern "$name" --dir "$verify_dir" --clobber
+            local_sum="$(sha256sum "dist/$name" | awk '{print $1}')"
+            remote_sum="$(sha256sum "$verify_dir/$name" | awk '{print $1}')"
+            if [ "$local_sum" != "$remote_sum" ]; then
+              echo "Asset $name on the release differs from the build" >&2
+              exit 1
+            fi
+            echo "verified $name sha256=$local_sum"
+          done
+          rm -rf "$verify_dir"
+
+      - name: Publish the verified release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+
+          # Anything else that looks like an updater output was not built here.
+          # Remove it so the release cannot offer a second installer or feed.
+          while IFS= read -r name; do
+            name="${name%$'\r'}"
+            case "$name" in
+              "OmniPDF-Setup-${version}.exe"|"OmniPDF-Setup-${version}.exe.blockmap"|"latest.yml")
+                ;;
+              *.exe|*.blockmap|latest*.yml)
+                echo "Removing stray release asset $name"
+                gh release delete-asset "$RELEASE_TAG" "$name" --yes
+                ;;
+            esac
+          done < <(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
+
+          # An older tag must not take the release marked "latest": installed
+          # builds resolve the feed through /releases/latest/download/. Only
+          # tags this workflow accepts count as a newest release.
+          newest="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          latest="--latest"
+          if [ "$newest" != "$RELEASE_TAG" ]; then
+            latest="--latest=false"
+            echo "Newest tag is $newest; $RELEASE_TAG will not become latest."
+          fi
+          # A release a human marked as a prerelease stays one: it must not
+          # become the update target.
+          if [ "$(gh release view "$RELEASE_TAG" --json isPrerelease --jq .isPrerelease)" = "true" ]; then
+            latest="--latest=false"
+            echo "$RELEASE_TAG is a prerelease; it will not become latest."
+          fi
+
+          gh release edit "$RELEASE_TAG" \
             --title "OmniPDF $version" \
-            --generate-notes \
-            "${assets[@]}"
+            --notes-file release-notes.md \
+            --draft=false \
+            "$latest"
+          echo "release ready: $(gh release view "$RELEASE_TAG" --json url --jq .url)"

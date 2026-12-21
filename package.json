@@ -1,6 +1,6 @@
 {
   "name": "omnipdf",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "private": true,
   "description": "OmniPDF - local PDF viewer, editor, form signer and OCR",
   "main": "main.js",
@@ -10,7 +10,7 @@
     "start": "electron .",
     "fixture": "node scripts/make-fixture.mjs",
     "selftest": "node scripts/selftest.mjs",
-    "smoke": "electron . --smoke",
+    "smoke": "node scripts/build-chrome-extension.mjs && electron . --smoke",
     "verify:packaged": "node scripts/packaged-jumplist-check.mjs",
     "verify:packaged-installer": "node scripts/packaged-installer-check.mjs",
     "verify:installer": "node scripts/installer-smoke.mjs",
@@ -19,8 +19,8 @@
     "chrome:package": "node scripts/package-chrome-extension.mjs",
     "chrome:smoke": "npm run chrome:package && node scripts/smoke-chrome-extension.mjs",
     "pack": "electron-builder --dir",
-    "dist": "node scripts/patch-nsis-banner.mjs && electron-builder --win nsis --x64 --publish never",
-    "package": "node scripts/patch-nsis-banner.mjs && electron-builder --win nsis --x64 --publish never"
+    "dist": "node scripts/patch-nsis-banner.mjs && electron-builder --win nsis --x64 --publish never && node scripts/verify-packaged-app.mjs",
+    "package": "node scripts/patch-nsis-banner.mjs && electron-builder --win nsis --x64 --publish never && node scripts/verify-packaged-app.mjs"
   },
   "dependencies": {
     "@signpdf/placeholder-pdf-lib": "^4.0.0",

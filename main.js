@@ -6,6 +6,7 @@ const fsp = require('node:fs/promises');
 const fs = require('node:fs');
 
 const { saveWithEdits, extractPages } = require('./src/core/edit');
+const { readPageBoxes } = require('./src/core/pageinfo');
 const { ensureSigner, signPdf } = require('./src/core/sign');
 const ocr = require('./src/core/ocr');
 const signatures = require('./src/main/signatures');
@@ -429,6 +430,10 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: false,
       spellcheck: false,
+      // A smoke run has no one watching the window. Without this, Chromium
+      // pauses pdf.js render frames when the window is hidden or covered and
+      // the run can stall until its timeout.
+      backgroundThrottling: !SMOKE,
       // Preload scripts do not receive the app's own arguments; this flag
       // lets the smoke build expose its real-input test hook only then.
       additionalArguments: SMOKE ? ['--omnipdf-smoke'] : [],
@@ -545,19 +550,87 @@ function createWindow() {
         const b64 = fs.readFileSync(fixture).toString('base64');
         // A second PDF with a different first-page size exercises the fit rule
         // without adding another checked-in fixture.
-        const { PDFDocument } = require('pdf-lib');
+        const { PDFDocument, degrees, rgb, PDFName, PDFNumber } = require('pdf-lib');
         const variant = await PDFDocument.create();
         variant.addPage([400, 600]);
         variant.addPage([612, 792]);
         variant.addPage([612, 792]);
         const variantB64 = Buffer.from(await variant.save()).toString('base64');
+        // Thumbnail fit fixture: a wide grid of page shapes in every /Rotate,
+        // plus landscape, inherited /Rotate 270, a shifted MediaBox, UserUnit
+        // 2, CropBox pages that must still show the whole MediaBox in the
+        // strip, and an inherited MediaBox page. Every page has four coloured
+        // corner blocks filling a quarter of its MediaBox corners, so a corner
+        // probe proves the whole page (not a crop) is shown at the right
+        // rotation. First pages are small letter pages (eager main renders).
+        const gridSpecs = [];
+        const gridShapes = [
+          [612, 792],
+          [36, 36],
+          [595, 842],
+          [144, 72],
+          [1500, 1500],
+          [3000, 4000],
+          [300, 2400],
+          [2400, 300],
+          [1200, 60],
+          [60, 1200],
+        ];
+        for (const [w, h] of gridShapes) {
+          for (const rot of [0, 90, 180, 270]) gridSpecs.push({ box: [0, 0, w, h], rot });
+        }
+        gridSpecs.push({ box: [0, 0, 792, 612], rot: 90 });
+        gridSpecs.push({ box: [0, 0, 400, 900], rot: 'inherit' });
+        gridSpecs.push({ box: [0, 0, 900, 400], rot: 'inherit' });
+        gridSpecs.push({ box: [50, 80, 662, 872], rot: 90 });
+        gridSpecs.push({ box: [0, 0, 300, 400], rot: 90, userUnit: 2 });
+        gridSpecs.push({ box: [0, 0, 612, 792], rot: 0, crop: [150, 150, 462, 642] });
+        gridSpecs.push({ box: [0, 0, 800, 600], rot: 90, crop: [400, 100, 800, 500] });
+        gridSpecs.push({ box: [0, 0, 500, 700], rot: 'inherit', inheritBox: true });
+        const rotated = await PDFDocument.create();
+        const CORNER_FILL = 0.24;
+        const paintCorners = (page, box) => {
+          const x0 = Math.min(box[0], box[2]);
+          const y0 = Math.min(box[1], box[3]);
+          const w = Math.abs(box[2] - box[0]);
+          const h = Math.abs(box[3] - box[1]);
+          const bw = w * CORNER_FILL;
+          const bh = h * CORNER_FILL;
+          // PDF user space is y-up: the top edge is y0 + h.
+          page.drawRectangle({ x: x0, y: y0 + h - bh, width: bw, height: bh, color: rgb(0.9, 0.1, 0.1) });
+          page.drawRectangle({ x: x0 + w - bw, y: y0 + h - bh, width: bw, height: bh, color: rgb(0.1, 0.7, 0.2) });
+          page.drawRectangle({ x: x0, y: y0, width: bw, height: bh, color: rgb(0.1, 0.3, 0.9) });
+          page.drawRectangle({ x: x0 + w - bw, y: y0, width: bw, height: bh, color: rgb(0.95, 0.8, 0.1) });
+        };
+        for (const spec of gridSpecs) {
+          const [x0, y0, x1, y1] = spec.box;
+          const page = rotated.addPage([x1 - x0, y1 - y0]);
+          if (x0 !== 0 || y0 !== 0) page.setMediaBox(x0, y0, x1 - x0, y1 - y0);
+          paintCorners(page, spec.box);
+          if (spec.crop) {
+            const [cx0, cy0, cx1, cy1] = spec.crop;
+            page.setCropBox(cx0, cy0, cx1 - cx0, cy1 - cy0);
+          }
+          if (spec.userUnit) page.node.set(PDFName.of('UserUnit'), PDFNumber.of(spec.userUnit));
+          if (spec.inheritBox) page.node.delete(PDFName.of('MediaBox'));
+          if (spec.rot === 'inherit') {
+            // No own /Rotate: the page tree's /Rotate 270 applies.
+          } else if (spec.rot === 0) {
+            page.node.set(PDFName.of('Rotate'), PDFNumber.of(0));
+          } else {
+            page.setRotation(degrees(spec.rot));
+          }
+        }
+        rotated.catalog.Pages().set(PDFName.of('Rotate'), PDFNumber.of(270));
+        rotated.catalog.Pages().set(PDFName.of('MediaBox'), rotated.context.obj([0, 0, 500, 700]));
+        const rotatedB64 = Buffer.from(await rotated.save()).toString('base64');
         // A long document gives the reading-position/thumbnail regression
         // enough pages for the left navigator to overflow.
         const longDoc = await PDFDocument.create();
         for (let i = 0; i < 60; i += 1) longDoc.addPage([612, 792]);
         fs.writeFileSync(positionPath, await longDoc.save());
         const result = await mainWindow.webContents.executeJavaScript(
-          `window.__smoke(${JSON.stringify(b64)}, ${JSON.stringify(variantB64)}, ${JSON.stringify(savePath)}, ${JSON.stringify(positionPath)})`
+          `window.__smoke(${JSON.stringify(b64)}, ${JSON.stringify(variantB64)}, ${JSON.stringify(savePath)}, ${JSON.stringify(positionPath)}, ${JSON.stringify(rotatedB64)})`
         );
         let textLayerViewer;
         try {
@@ -793,6 +866,16 @@ if (SMOKE) {
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode });
     return true;
   });
+  // Smoke-only: resize the real window so the suite can prove thumbnails
+  // still fit after a window resize.
+  ipcMain.handle('smoke:resize', (event, width, height) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return false;
+    const w = Math.max(960, Math.round(Number(width) || 1200));
+    const h = Math.max(620, Math.round(Number(height) || 900));
+    win.setSize(w, h);
+    return true;
+  });
 }
 
 ipcMain.handle('print:document', (event) => {
@@ -887,6 +970,18 @@ ipcMain.handle('file:saveAs', async (_event, payload) => {
 ipcMain.handle('core:edit', async (_event, payload) => {
   const result = await saveWithEdits(payload.bytes, payload);
   return { bytes: result.bytes, errors: result.errors };
+});
+
+// The thumbnail strip draws each page's whole MediaBox, not the CropBox that
+// PDF.js exposes as the view. pdf-lib reads the boxes; a parse failure returns
+// null and the viewer falls back to the PDF.js view for every page.
+ipcMain.handle('core:pageBoxes', async (_event, payload) => {
+  try {
+    const bytes = payload && payload.bytes ? Buffer.from(payload.bytes) : null;
+    return await readPageBoxes(bytes);
+  } catch {
+    return null;
+  }
 });
 
 ipcMain.handle('core:sign', async (_event, payload) => {

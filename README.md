@@ -199,25 +199,39 @@ this repository's GitHub Releases feed. For local testing, or to point an
 installed build at a different host, set `OMNIPDF_UPDATE_URL` before launch.
 
 A release is the contents of `dist/`: `OmniPDF-Setup-<version>.exe`, its
-`.blockmap`, and `latest.yml`. Bump `version`, commit the change, and push a
-matching `v<version>` tag. The workflow in `.github/workflows/release.yml`
-builds the unsigned installer and publishes all three files to the repository's
-latest GitHub release, so installed copies can pick them up. Update activity is
-logged to `updates.log` in the app data directory (Help > Open Update Log).
+`.blockmap`, and `latest.yml`. Bump `version`, move the notes into the
+`CHANGELOG.md` section `## [<version>]`, commit the change, and push a matching
+`v<version>` tag. The workflow in `.github/workflows/release.yml` is the only
+step that publishes: it builds the installer from the tag, takes the release
+notes from the same tag's CHANGELOG section, waits for CI to pass on that
+commit, then uploads all three files to a draft release, downloads them again
+to compare with the build, and only then publishes. Installed copies then pick
+them up. A hand publish starts the same workflow and is taken back to draft at
+once, so a wrong hand upload is not served while the build runs. A note edit
+starts it too, but the release stays live until the build and CI are done and
+its files are about to be replaced; then it goes to draft for the upload and
+verification and is published again with the notes from the CHANGELOG. Do not
+upload a release by hand. Update activity is logged to `updates.log` in the app
+data directory (Help > Open Update Log).
 
-Only app releases should become the repository's latest release. Publish
-documentation-only tags as drafts or prereleases; GitHub's `latest/download`
-path otherwise resolves to a release without updater assets.
+The newest `v<major>.<minor>.<patch>` tag becomes the repository's latest
+release. Older tags are published without that marker, so `latest/download`
+keeps pointing at the newest version. Tags that are not
+`v<major>.<minor>.<patch>` are rejected, and a release for one is moved back to
+draft, so use a draft or prerelease for a documentation-only tag. If a run
+fails after it takes a release back to draft, that release stays a draft until
+a later run passes.
 
 Serve the feed from a host that supports HTTP range requests (S3, R2, nginx);
 without them electron-updater falls back to a full installer download.
 
 Builds are **unsigned by default**, so SmartScreen warns on first install and
-updates cannot be cryptographically attributed. For signed releases set
-`CSC_LINK` and `CSC_KEY_PASSWORD` for electron-builder (or configure Azure
-Trusted Signing), then add the certificate's publisher name as
-`win.publisherName` so electron-updater verifies the downloaded installer
-before running it.
+updates cannot be cryptographically attributed. For signed releases, add the
+code-signing certificate and its password as the repository secrets
+`CSC_LINK` and `CSC_KEY_PASSWORD` (or set them for a local `npm run dist`),
+then add the certificate's publisher name as `win.publisherName` so
+electron-updater verifies the downloaded installer before running it. Without
+the signing secrets the release workflow builds an unsigned installer.
 
 ## Build, package and install
 
@@ -357,7 +371,7 @@ with the image plus an invisible, word-positioned text layer.
   150 DPI; very large documents take longer to prepare and use more memory.
 - **Windows only**, due to the packaging and install scripts.
 - **Auto-updates are unsigned until a certificate is configured.** SmartScreen
-  warns on first install; set `CSC_LINK` before distributing.
+  warns on first install; set the signing secrets before distributing.
 
 ## Notes for future sessions
 

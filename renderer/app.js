@@ -1,4 +1,13 @@
 import * as pdfjsLib from '/vendor/build/pdf.mjs';
+import {
+  THUMB_BOX_WIDTH,
+  THUMB_MAX_HEIGHT,
+  THUMB_MIN_HEIGHT,
+  thumbPixelRatio,
+  rotatedBoxDimensions,
+  planThumbFit,
+  containRect,
+} from './thumb-fit.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/build/pdf.worker.mjs';
 
@@ -15,16 +24,20 @@ const MAX_CANVAS_SIDE = 8192;
 const MAX_PRINT_PIXELS = 12_000_000;
 const PRINT_DPI = 150;
 const EAGER_RENDER_LIMIT = 4;
-const THUMB_WIDTH = 146;
+// Pages within this distance of the viewport stay rendered: the
+// IntersectionObserver pre-renders them, and it only fires again when a page
+// crosses this margin.
+const RENDER_MARGIN = 700;
 const HISTORY_LIMIT = 40;
-const BUILD_TAG = 'build-12';
+const BUILD_TAG = 'build-14';
+
 
 const IDS = [
   'btn-open', 'btn-save', 'btn-saveas', 'btn-print', 'btn-undo', 'btn-redo', 'btn-prev', 'btn-next',
   'page-input', 'page-total',
   'btn-zoom-out', 'btn-zoom-in', 'btn-fit', 'btn-fit-page', 'btn-actual', 'zoom-label',
   'btn-fullscreen',
-  'pages', 'viewer', 'thumbs', 'search', 'search-count', 'btn-find-prev', 'btn-find-next',
+  'pages', 'viewer', 'sidebar', 'thumbs', 'search', 'search-count', 'btn-find-prev', 'btn-find-next',
   'status-file', 'status-msg', 'btn-rotate', 'btn-delete-page', 'btn-extract',
   'btn-ocr', 'btn-sign', 'dlg-sign', 'sign-name', 'sign-reason', 'sign-location',
   'sign-pad', 'sign-pad-hint', 'sign-clear', 'sign-import', 'sign-file', 'sign-save',
@@ -88,6 +101,9 @@ let allowUnload = false;
 let scaleRenderTimer = null;
 let pinch = null;
 let wheelZoom = null;
+// Page renders in flight. Thumbnail decoding yields to them: a page the reader
+// is looking at must not wait behind the strip.
+let pageRenders = 0;
 let printBusy = false;
 let printUrls = [];
 
@@ -118,6 +134,10 @@ function createTab() {
     formValues: {},
     pageEls: new Map(),
     thumbEls: new Map(),
+    // PDF boxes from the main process (MediaBox/CropBox) and the last rotated
+    // page size used for each thumbnail box. thumbBases is keyed by page idx.
+    pageBoxes: null,
+    thumbBases: new Map(),
     textItems: new Map(),
     searchHits: [],
     searchActive: 0,
@@ -560,9 +580,76 @@ function pageRotation(s, page, idx) {
 }
 
 function setThumbAspect(thumb, vp) {
-  const canvas = thumb && thumb.querySelector('canvas');
-  if (!canvas) return;
-  canvas.style.aspectRatio = `${Math.max(1, vp.width)} / ${Math.max(1, vp.height)}`;
+  if (!thumb || !vp) return;
+  const width = Math.max(1e-6, Number(vp.width) || 0);
+  const height = Math.max(1e-6, Number(vp.height) || 0);
+  const ratio = `${width} / ${height}`;
+  // The box carries the page's rotated aspect ratio, so its height follows
+  // the sidebar width at every window size. The canvas carries the same ratio
+  // and shrinks inside the box; min/max height keep tiny, very wide and very
+  // tall pages inside the strip. The limits live here and nowhere else.
+  thumb.style.aspectRatio = ratio;
+  thumb.style.minHeight = `${THUMB_MIN_HEIGHT}px`;
+  thumb.style.maxHeight = `${THUMB_MAX_HEIGHT}px`;
+  const canvas = thumb.querySelector('canvas');
+  if (canvas) canvas.style.aspectRatio = ratio;
+}
+
+// Record the page's real rotated display size for a thumbnail and apply it to
+// the box and canvas. Called on build, rotate, re-render and window resize.
+function applyThumbBase(s, idx, thumb, base) {
+  if (!thumb || !base) return;
+  if (s && s.thumbBases) s.thumbBases.set(idx, { width: base.width, height: base.height });
+  setThumbAspect(thumb, base);
+}
+
+// Whole-page thumbnail viewport: the /MediaBox box read by the main process,
+// rotated by the page's own /Rotate plus any in-app rotation. The CropBox that
+// PDF.js uses for `page.view` is deliberately ignored, so a small CropBox can
+// never crop a thumbnail. Falls back to the PDF.js view when boxes are absent
+// or unreadable (for example a PDF pdf-lib cannot parse).
+function thumbBaseViewport(s, page, idx, rotation) {
+  const native = page.getViewport({ scale: 1, rotation });
+  const info = s && s.pageBoxes ? s.pageBoxes[idx] : null;
+  const box = info && Array.isArray(info.mediaBox) ? info.mediaBox.map(Number) : null;
+  if (
+    box &&
+    box.length === 4 &&
+    box.every(Number.isFinite) &&
+    box[2] > box[0] &&
+    box[3] > box[1]
+  ) {
+    try {
+      const Viewport = native.constructor;
+      const userUnit = Number.isFinite(page.userUnit) && page.userUnit > 0 ? page.userUnit : 1;
+      const viewport = new Viewport({ viewBox: box, userUnit, scale: 1, rotation });
+      if (viewport.width > 0 && viewport.height > 0) return viewport;
+    } catch {
+      /* fall back to the PDF.js view */
+    }
+  }
+  return native;
+}
+
+function scaleThumbViewport(base, scale) {
+  try {
+    if (typeof base.clone === 'function') return base.clone({ scale });
+  } catch {
+    /* rebuild below */
+  }
+  const Viewport = base.constructor;
+  return new Viewport({
+    viewBox: base.viewBox,
+    userUnit: base.userUnit || 1,
+    scale,
+    rotation: base.rotation,
+  });
+}
+
+async function getThumbBaseViewport(s, idx) {
+  const page = await s.pdf.getPage(idx + 1);
+  const rotation = pageRotation(s, page, idx);
+  return { page, rotation, base: thumbBaseViewport(s, page, idx, rotation) };
 }
 
 async function getViewport(s, idx, scale = s.scale) {
@@ -604,6 +691,12 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
   }
   setMsgFor(s, 'Loading…');
 
+  // Read the page boxes in the main process while PDF.js parses the file. A
+  // failure returns null and thumbnails fall back to the PDF.js view.
+  const boxesPromise =
+    window.omnipdf && typeof window.omnipdf.pageBoxes === 'function'
+      ? window.omnipdf.pageBoxes({ bytes }).catch(() => null)
+      : Promise.resolve(null);
   const doc = await pdfjsLib.getDocument(pdfLoadOptions(bytes)).promise;
 
   // Give every newly opened document the same on-screen page width, whether
@@ -628,6 +721,7 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
     }
   }
 
+  const pageBoxes = await boxesPromise;
   if (s.closed) {
     try {
       await doc.destroy();
@@ -650,6 +744,8 @@ async function openBytes(s, bytes, name, filePath, options = {}) {
   s.fileName = name;
   s.filePath = filePath || null;
   s.pageOrder = Array.from({ length: doc.numPages }, (_, i) => i);
+  s.pageBoxes = Array.isArray(pageBoxes) && pageBoxes.length === doc.numPages ? pageBoxes : null;
+  s.thumbBases = new Map();
   if (s.signDraft) {
     if (keepSignDraft && draftPos >= 0 && draftPos < doc.numPages) {
       s.signDraft.page = draftPos;
@@ -792,6 +888,7 @@ async function buildPages(s) {
   el.thumbs.innerHTML = '';
   s.pageEls.clear();
   s.thumbEls.clear();
+  s.thumbMarked = null;
   if (s.io) s.io.disconnect();
   s.io = new IntersectionObserver(
     (entries) => {
@@ -803,12 +900,14 @@ async function buildPages(s) {
         renderPage(s, idx).catch(() => {});
       }
     },
-    { root: el.viewer, rootMargin: '700px 0px' }
+    { root: el.viewer, rootMargin: `${RENDER_MARGIN}px 0px` }
   );
 
   for (let pos = 0; pos < s.pageOrder.length; pos += 1) {
     const idx = s.pageOrder[pos];
     const vp = await getViewport(s, idx);
+    if (s !== state) return;
+    const thumbBase = await getThumbBaseViewport(s, idx);
     if (s !== state) return;
 
     const baseW = s.pageWidth || vp.width / s.scale;
@@ -836,16 +935,18 @@ async function buildPages(s) {
       rendered: '',
       renderSeq: 0,
       widgets: [],
+      hasBitmap: false,
     });
     s.io.observe(div);
 
     const thumb = document.createElement('div');
     thumb.className = 'thumb';
     thumb.innerHTML = `<canvas></canvas><span class="thumb-label">${pos + 1}</span>`;
-    // Reserve the page's real aspect ratio before its bitmap exists. Otherwise
-    // every thumbnail starts at the canvas default ratio and grows when it
-    // renders, reflowing the strip and pushing the active page out of view.
-    setThumbAspect(thumb, vp);
+    // Reserve the page's real rotated MediaBox aspect ratio before its bitmap
+    // exists. Otherwise every thumbnail starts at the canvas default ratio
+    // and grows when it renders, reflowing the strip and pushing the active
+    // page out of view.
+    applyThumbBase(s, idx, thumb, thumbBase.base);
     thumb.addEventListener('click', () => scrollToPage(s, pos));
     el.thumbs.appendChild(thumb);
     s.thumbEls.set(idx, thumb);
@@ -868,48 +969,149 @@ async function buildPages(s) {
   }, 60);
 }
 
+const THUMB_WINDOW = 12;
+let thumbStripTimer = 0;
+
+// The strip follows the page being read. Refilling is debounced so a scroll
+// through a long book refreshes the strip once it stops, not per page.
+function scheduleThumbStrip(s) {
+  window.clearTimeout(thumbStripTimer);
+  thumbStripTimer = window.setTimeout(() => {
+    thumbStripTimer = 0;
+    if (s === state && hasDoc(s)) renderThumbs(s).catch(() => {});
+  }, 200);
+}
+
+let thumbRefitTimer = 0;
+
+// Window resize and display-scale changes (moving the window to a screen with
+// another scale factor) re-assert every thumbnail box from its page's real
+// rotated size. A new pixel ratio also redraws the bitmaps at the new scale.
+function scheduleThumbRefit() {
+  window.clearTimeout(thumbRefitTimer);
+  thumbRefitTimer = window.setTimeout(() => {
+    thumbRefitTimer = 0;
+    const s = state;
+    if (!s || s.closed || !hasDoc(s)) return;
+    for (const idx of s.pageOrder) {
+      const thumb = s.thumbEls.get(idx);
+      const base = s.thumbBases.get(idx);
+      if (thumb && base) setThumbAspect(thumb, base);
+    }
+    // Each thumbnail records the display scale of its bitmap. A new scale
+    // redraws the finished ones at device resolution; pages outside the
+    // current window redraw at the new scale as they scroll into view.
+    const ratio = thumbPixelRatio(window.devicePixelRatio);
+    const needsRedraw = [...s.thumbEls.values()].some(
+      (thumb) => thumb.dataset.done === '1' && thumb.dataset.dpr !== String(ratio)
+    );
+    if (needsRedraw) renderThumbs(s).catch(() => {});
+    revealThumb(s);
+  }, 150);
+}
+
 async function renderThumbs(s) {
   if (s !== state || s.closed) return;
-  // Render the page the reader is on first, so the navigator shows the right
-  // thumbnail immediately even when a long document's strip is still filling.
+  // Bitmaps are drawn at the current display scale (1x to 2x). A finished
+  // thumbnail drawn at another scale (the window moved to a screen with a
+  // different scale factor) is redrawn; the old bitmap stays until its
+  // replacement is ready so nothing flashes blank.
+  const pixelRatio = thumbPixelRatio(window.devicePixelRatio);
+  // Render the strip around the page being read, outward from it. Queuing
+  // every thumbnail of a 1,024-page book put up to two hundred page parses
+  // ahead of the page the reader was waiting for, which left that page blank
+  // for tens of seconds after a zoom step. Scrolling the strip or jumping to
+  // another page fills the window around the new page instead.
   const run = (s.thumbRun = (s.thumbRun || 0) + 1);
-  const activeIdx = s.pageOrder[s.current];
-  const order = activeIdx == null
-    ? s.pageOrder.slice()
-    : [activeIdx, ...s.pageOrder.filter((idx) => idx !== activeIdx)];
-  for (const idx of order) {
+  const center = s.current;
+  const span = s.pageOrder.length > 200 ? THUMB_WINDOW : s.pageOrder.length;
+  // Move the strip to the new page before refilling: a scroll that keeps
+  // moving starts a new run and returns from this one early, so waiting for the
+  // refill to finish left the strip on the old page for the whole scroll.
+  revealThumb(s);
+  const order = [];
+  for (let offset = 0; offset < span && order.length < span; offset += 1) {
+    const forward = center + offset;
+    const backward = center - offset;
+    if (forward < s.pageOrder.length && !order.includes(forward)) order.push(forward);
+    if (backward >= 0 && !order.includes(backward)) order.push(backward);
+  }
+  for (const pos of order) {
     if (s !== state || s.closed || run !== s.thumbRun) return;
+    const idx = s.pageOrder[pos];
+    // Let page renders preempt the strip. A thumbnail can wait, a page on
+    // screen cannot; only the page being read comes first, because its
+    // thumbnail is what the reader is waiting for. The deadline keeps one
+    // stuck render from stopping the strip forever.
+    if (Math.abs(pos - center) > 1) {
+      const deadline = Date.now() + 2000;
+      while (pageRenders > 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        if (s !== state || s.closed || run !== s.thumbRun) return;
+      }
+    }
     const thumb = s.thumbEls.get(idx);
-    if (!thumb || thumb.dataset.done === '1') continue;
+    if (!thumb || (thumb.dataset.done === '1' && thumb.dataset.dpr === String(pixelRatio))) continue;
     try {
       const page = await s.pdf.getPage(idx + 1);
       if (s !== state || s.closed || run !== s.thumbRun) return;
       if (s.thumbEls.get(idx) !== thumb) continue;
       const rotation = pageRotation(s, page, idx);
-      const base = page.getViewport({ scale: 1, rotation });
-      const scale = THUMB_WIDTH / Math.max(base.width, 1);
-      const vp = page.getViewport({ scale, rotation });
+      // Always derive the fit from the page's real rotated MediaBox. Nothing
+      // from the main view scale or a previous box size is reused.
+      const base = thumbBaseViewport(s, page, idx, rotation);
+      const plan = planThumbFit(base.width, base.height, pixelRatio);
+      let vp = scaleThumbViewport(base, plan.scale);
+      // Guard: the viewport must never be larger than the bitmap. If the
+      // plan ever produced that, shrink the uniform scale and size the bitmap
+      // to the exact rendered size instead of clipping the page.
+      if (
+        !(vp.width > 0) ||
+        !(vp.height > 0) ||
+        vp.width > plan.bitmapWidth + 0.05 ||
+        vp.height > plan.bitmapHeight + 0.05
+      ) {
+        const safeScale =
+          Math.min(
+            plan.bitmapWidth / Math.max(base.width, 1e-6),
+            plan.bitmapHeight / Math.max(base.height, 1e-6)
+          ) * 0.98;
+        vp = scaleThumbViewport(base, safeScale > 0 ? safeScale : plan.scale);
+      }
+      const bitmapWidth = Math.max(plan.bitmapWidth, Math.ceil(vp.width - 0.05));
+      const bitmapHeight = Math.max(plan.bitmapHeight, Math.ceil(vp.height - 0.05));
       // Decode into a detached canvas. A rotation or a newer strip run can
       // land while this thumbnail decodes; the stale bitmap must never reach
       // the strip or mark the thumbnail done.
       const offscreen = document.createElement('canvas');
-      offscreen.width = Math.max(1, Math.floor(vp.width));
-      offscreen.height = Math.max(1, Math.floor(vp.height));
+      offscreen.width = Math.max(1, bitmapWidth);
+      offscreen.height = Math.max(1, bitmapHeight);
       try {
         await page.render({ canvasContext: offscreen.getContext('2d'), canvas: offscreen, viewport: vp }).promise;
         if (s !== state || s.closed || run !== s.thumbRun) return;
         if (s.thumbEls.get(idx) !== thumb || pageRotation(s, page, idx) !== rotation) continue;
+        // Final guard: the rendered page fits inside the bitmap. The CSS
+        // (canvas aspect ratio + object-fit: contain) shows the whole bitmap
+        // inside the box even when a box is clamped at its min/max height.
+        if (!(vp.width <= offscreen.width + 0.01 && vp.height <= offscreen.height + 0.01)) continue;
         const canvas = thumb.querySelector('canvas');
         canvas.width = offscreen.width;
         canvas.height = offscreen.height;
         canvas.getContext('2d').drawImage(offscreen, 0, 0);
-        setThumbAspect(thumb, vp);
+        applyThumbBase(s, idx, thumb, base);
+        thumb.dataset.dpr = String(pixelRatio);
         thumb.dataset.done = '1';
       } finally {
         offscreen.width = 1;
         offscreen.height = 1;
       }
-      if (s === state && idx === activeIdx) revealThumb(s);
+      if (s === state && pos === s.current) {
+        revealThumb(s);
+        // Paint the finished thumbnail onto a page still waiting for its full
+        // bitmap, so a high-zoom first render lands as a real page at once
+        // instead of a blank one.
+        paintPagePreview(s, idx);
+      }
     } catch {
       /* non-fatal */
     }
@@ -925,9 +1127,14 @@ async function renderThumbs(s) {
 function renderPage(s, idx) {
   const entry = s.pageEls.get(idx);
   if (!entry || !s.pdf) return Promise.resolve();
+  paintPagePreview(s, idx);
+  pageRenders += 1;
   entry.chain = (entry.chain || Promise.resolve())
     .then(() => doRenderPage(s, idx))
-    .catch(() => {});
+    .catch(() => {})
+    .then(() => {
+      pageRenders -= 1;
+    });
   return entry.chain;
 }
 
@@ -942,6 +1149,35 @@ function blankCanvas(canvas) {
   // black page.
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, 1, 1);
+}
+
+// Paint the page's thumbnail into its empty canvas the moment a render is
+// asked for. A page the release blanked is a white 1x1 canvas until its
+// render lands, so a reader who scrolls or jumps to it would see a blank page
+// for as long as the render takes. The thumbnail is already in memory, so this
+// is one draw; the full render below replaces it.
+function paintPagePreview(s, idx) {
+  const entry = s.pageEls.get(idx);
+  if (!entry) return;
+  const canvas = entry.div.querySelector('.page-canvas');
+  if (!canvas || entry.hasBitmap) return;
+  const thumb = s.thumbEls.get(idx);
+  const source = thumb && thumb.querySelector('canvas');
+  // An unrendered thumbnail keeps the canvas default size, not 1x1, so check
+  // the thumbnail's own done flag: painting its blank canvas over the page
+  // made the page white until the real render landed.
+  if (!source || thumb.dataset.done !== '1') return;
+  // A thumbnail shows the whole MediaBox; the main page may show a smaller
+  // CropBox. Never stretch the whole-page preview into a differently shaped
+  // page box: the reader waits for the real render instead.
+  const entryAspect = entry.baseW / Math.max(1e-6, entry.baseH);
+  const sourceAspect = source.width / Math.max(1, source.height);
+  if (!(entryAspect > 0) || Math.abs(sourceAspect - entryAspect) > entryAspect * 0.03) return;
+  try {
+    swapPageCanvas(canvas, source);
+  } catch {
+    /* the full render below still runs */
+  }
 }
 
 function showPageError(entry, pageNumber, error) {
@@ -1058,7 +1294,8 @@ async function doRenderPage(s, idx) {
     try {
       // A cancelled render must stop the retry ladder; trying the same stale
       // scale again at a lower resolution would race the newest render.
-      if (!(await paintPage(page, canvas, renderViewport, entry, current))) return;
+      const painted = await paintPage(page, canvas, renderViewport, entry, current);
+      if (!painted) return;
       failure = null;
       break;
     } catch (error) {
@@ -1075,6 +1312,10 @@ async function doRenderPage(s, idx) {
     return;
   }
 
+  // The page now holds a real bitmap, so the thumbnail preview below must
+  // never replace it.
+  entry.hasBitmap = true;
+
   const baseW = entry.baseW || s.pageWidth || vp.width / s.scale;
   const baseH = entry.baseH || vp.height / s.scale;
   entry.baseW = baseW;
@@ -1085,9 +1326,11 @@ async function doRenderPage(s, idx) {
   entry.vp = vp;
   clearPageError(entry);
 
-  await buildTextLayer(s, idx, page, vp, seq);
-  await buildWidgets(s, idx, page, vp);
-  await layoutPage(s, idx);
+  Promise.resolve()
+    .then(() => buildTextLayer(s, idx, page, vp, seq))
+    .then(() => buildWidgets(s, idx, page, vp))
+    .then(() => layoutPage(s, idx))
+    .catch(() => {});
 }
 
 async function buildTextLayer(s, idx, page, vp, seq) {
@@ -1127,7 +1370,11 @@ async function buildTextLayer(s, idx, page, vp, seq) {
     spans.push({ span, item, angle });
   }
 
-  // Horizontal scale correction makes selection track the glyphs.
+  // Horizontal scale correction makes selection track the glyphs. Measure
+  // every span first and write the transforms after: reading and writing
+  // layout per span forced one layout per glyph run, which took tens of
+  // seconds on a dense page at high zoom before the text layer appeared.
+  const fixes = [];
   for (const { span, item, angle } of spans) {
     if (Math.abs(angle) > 0.01) continue;
     const measured = span.getBoundingClientRect().width;
@@ -1135,9 +1382,12 @@ async function buildTextLayer(s, idx, page, vp, seq) {
     if (measured > 1 && target > 1) {
       const sx = target / measured;
       if (sx > 0.15 && sx < 8 && Math.abs(sx - 1) > 0.02) {
-        span.style.transform = `scaleX(${sx})`;
+        fixes.push({ span, sx });
       }
     }
+  }
+  for (const { span, sx } of fixes) {
+    span.style.transform = `scaleX(${sx})`;
   }
 }
 
@@ -3019,22 +3269,40 @@ function scrollToPage(s, pos) {
   const safe = clamp(Number(pos) || 0, 0, Math.max(0, s.pageOrder.length - 1));
   s.current = safe;
   el['page-input'].value = String(safe + 1);
-  for (const [idx, thumb] of s.thumbEls) {
-    thumb.classList.toggle('is-current', s.pageOrder[safe] === idx);
-  }
+  markCurrentThumb(s, s.pageOrder[safe]);
+  // A click on a thumbnail, or a jump from the page box, is an explicit move:
+  // bring that thumbnail into view even if the strip was scrolled by hand a
+  // moment ago.
+  stripHoldUntil = 0;
   const target = el.pages.children[safe];
   if (target) target.scrollIntoView({ block: 'start', behavior: 'auto' });
   revealThumb(s);
   queueReadingPosition(s);
 }
 
-// Keep the left page navigator on the page being read: restoring a saved
-// position can land far down a long document while the thumbnail strip is
-// still scrolled to the top.
+// Keep the left page navigator on the page being read. Centring a thumbnail is
+// arithmetic on the sidebar's own scroll box: scrollIntoView() also scrolls
+// every ancestor, and it could move the page view the reader was scrolling.
+// Every thumbnail exists with its aspect ratio reserved, so the centre is
+// accurate even before that thumbnail is painted.
+let stripHoldUntil = 0;
+
 function revealThumb(s) {
   if (!s || s !== state || !hasDoc(s)) return;
+  if (Date.now() < stripHoldUntil) return;
   const thumb = s.thumbEls.get(s.pageOrder[s.current]);
-  if (thumb) thumb.scrollIntoView({ block: 'center' });
+  const sidebar = el.sidebar;
+  if (!thumb || !sidebar) return;
+  const max = sidebar.scrollHeight - sidebar.clientHeight;
+  if (max <= 1) return;
+  const box = thumb.getBoundingClientRect();
+  const view = sidebar.getBoundingClientRect();
+  const target = clamp(
+    sidebar.scrollTop + (box.top - view.top) - (sidebar.clientHeight - box.height) / 2,
+    0,
+    max
+  );
+  if (Math.abs(sidebar.scrollTop - target) > 1) sidebar.scrollTop = target;
 }
 
 function focusPageInput() {
@@ -3046,37 +3314,65 @@ function focusPageInput() {
   el['page-input'].select();
 }
 
+// Mark one thumbnail as current. Writing the class on every thumbnail on each
+// page change was one style write per page of the book.
+function markCurrentThumb(s, idx) {
+  if (!s || s.thumbMarked === idx) return;
+  const prev = s.thumbEls.get(s.thumbMarked);
+  if (prev) prev.classList.remove('is-current');
+  const next = s.thumbEls.get(idx);
+  if (next) next.classList.add('is-current');
+  s.thumbMarked = idx;
+}
+
 function updateCurrentPage(s) {
   if (!s || s !== state || !hasDoc(s)) return;
-  const viewerTop = el.viewer.getBoundingClientRect().top;
+  // Offsets, not one rectangle per page: this runs while the reader scrolls,
+  // and 1,024 rectangle reads per call forced a layout every time. #viewer is
+  // the offset parent of a page, so offsetTop is in scroll coordinates.
+  const scrollTop = el.viewer.scrollTop;
+  const line = scrollTop + 12;
+  const children = el.pages.children;
   let best = 0;
   let bestDist = Infinity;
-  for (let pos = 0; pos < el.pages.children.length; pos += 1) {
-    const box = el.pages.children[pos].getBoundingClientRect();
-    const dist = Math.abs(box.top - viewerTop - 12);
-    if (box.bottom > viewerTop && dist < bestDist) {
+  for (let pos = 0; pos < children.length; pos += 1) {
+    const div = children[pos];
+    const start = div.offsetTop;
+    if (start + div.offsetHeight <= scrollTop) continue;
+    const dist = Math.abs(start - line);
+    if (dist < bestDist) {
       bestDist = dist;
       best = pos;
     }
   }
   s.current = best;
   el['page-input'].value = String(best + 1);
-  for (const [idx, thumb] of s.thumbEls) {
-    thumb.classList.toggle('is-current', s.pageOrder[best] === idx);
+  markCurrentThumb(s, s.pageOrder[best]);
+  if (best !== s.thumbCenter) {
+    s.thumbCenter = best;
+    // Scroll the strip now, not after the refill below. The refill can take a
+    // second per thumbnail, and a scroll that keeps moving restarts it.
+    revealThumb(s);
+    scheduleThumbStrip(s);
   }
 }
 
-// Pages whose box is within one viewport height of the visible area. Every box
-// is read in a single pass with no style write in between, so a long document
-// costs one layout instead of one layout per page.
-function pagesNearViewport(s) {
+// Pages whose box is within `margin` of the visible area. Every box is read in
+// a single pass with no style write in between, so a long document costs one
+// layout instead of one layout per page.
+function pagesNearViewport(s, margin) {
   const near = new Set();
-  const view = el.viewer.getBoundingClientRect();
+  const viewer = el.viewer;
+  const top = viewer.scrollTop - margin;
+  const bottom = viewer.scrollTop + viewer.clientHeight + margin;
+  // offsetTop and offsetHeight are arithmetic reads once layout is clean,
+  // unlike one getBoundingClientRect() per page: at 1,024 pages that forced
+  // two synchronous layout passes on every settled zoom.
   for (const idx of s.pageOrder) {
     const entry = s.pageEls.get(idx);
     if (!entry) continue;
-    const box = entry.div.getBoundingClientRect();
-    if (box.bottom > view.top - 300 && box.top < view.bottom + 300) near.add(idx);
+    const start = entry.div.offsetTop;
+    if (start + entry.div.offsetHeight > top && start < bottom) near.add(idx);
   }
   return near;
 }
@@ -3118,14 +3414,11 @@ async function applyScale(s, focal = null) {
     // scale can never overlap or be overwritten by the cancelled one.
     entry.div.style.width = `${width}px`;
     entry.div.style.height = `${height}px`;
-    const canvas = entry.div.querySelector('.page-canvas');
-    if (canvas && canvas.width <= 1) {
-      // A page that has no bitmap yet needs an opaque box, or the resized
-      // canvas would show as black until its render lands. Pages that still
-      // hold one keep it: stretching the old bitmap briefly is much better
-      // than flashing white, and it is released once the zoom settles.
-      blankCanvas(canvas);
-    }
+    // Pages that still hold a bitmap keep it: stretching the old one briefly
+    // is much better than flashing white, and it is released once the zoom
+    // settles. Pages that have none are already a white 1x1 canvas from
+    // blankCanvas, so re-blanking them here only cost a canvas reset per page
+    // per zoom step.
     clearPageError(entry);
     const textLayer = entry.div.querySelector('.text-layer');
     if (textLayer && textLayer.firstChild) textLayer.innerHTML = '';
@@ -3148,24 +3441,65 @@ async function applyScale(s, focal = null) {
   scaleRenderTimer = window.setTimeout(() => {
     scaleRenderTimer = null;
     if (s !== state || s.closed) return;
-    // Re-measure once the new layout exists, then release the bitmaps of the
-    // pages the reader zoomed away from. Doing that per wheel tick was as
-    // expensive as the resize itself.
-    const settled = pagesNearViewport(s);
-    for (const idx of s.pageOrder) {
-      const entry = s.pageEls.get(idx);
-      if (!entry) continue;
-      if (settled.has(idx)) {
-        renderPage(s, idx).catch(() => {});
-        continue;
-      }
-      const canvas = entry.div.querySelector('.page-canvas');
-      if (canvas && canvas.width > 1) blankCanvas(canvas);
-    }
+    releaseFarBitmaps(s);
     updateCurrentPage(s);
   }, 160);
 
   updateCurrentPage(s);
+}
+
+// Release the bitmaps of the pages far from the viewport once the zoom has
+// settled. A page that is on screen is never blanked, and neither is a page the
+// observer keeps pre-rendered: blanking one of those would leave a page the
+// reader is looking at, or is about to scroll to, blank until it crosses the
+// observer's margin again, which it does not do while it stays inside it.
+function releaseFarBitmaps(s) {
+  if (s !== state || !hasDoc(s)) return;
+  // Refresh the pages near the viewport at the settled scale first, so bailing
+  // out of the release below can never leave one of them stretched.
+  const keep = pagesNearViewport(s, RENDER_MARGIN);
+  const view = el.viewer.getBoundingClientRect();
+  const rank = (idx) => {
+    const entry = s.pageEls.get(idx);
+    const box = entry ? entry.div.getBoundingClientRect() : null;
+    if (!box) return Infinity;
+    if (box.bottom > view.top && box.top < view.bottom) return -1;
+    return box.bottom <= view.top ? view.top - box.bottom : box.top - view.bottom;
+  };
+  // Visible pages first, then each page after its neighbour outward, so a page
+  // that still has to parse for the first time is never queued behind pages
+  // that are off screen.
+  for (const idx of [...keep].sort((a, b) => rank(a) - rank(b))) {
+    if (s !== state) return;
+    if (s.pageEls.has(idx)) renderPage(s, idx).catch(() => {});
+  }
+  const scrollTop = el.viewer.scrollTop;
+  const viewWidth = el.viewer.clientWidth;
+  const viewHeight = el.viewer.clientHeight;
+  for (const idx of s.pageOrder) {
+    if (s !== state) return;
+    if (keep.has(idx)) continue;
+    const entry = s.pageEls.get(idx);
+    if (!entry) continue;
+    const canvas = entry.div.querySelector('.page-canvas');
+    // A page that has never painted holds no bitmap to free: its canvas is
+    // the 300x150 default (or a thumbnail preview). Resetting one thousand of
+    // those allocated and blanked a canvas each, which blocked the first zoom
+    // after opening a long book for tens of seconds.
+    if (!canvas || canvas.width <= 1 || !entry.hasBitmap) continue;
+    entry.hasBitmap = false;
+    // The reader moved while this pass was running. The kept set was measured
+    // at the old position, so stop instead of blanking a page under the new
+    // one; the next settle releases the rest.
+    if (
+      el.viewer.scrollTop !== scrollTop ||
+      el.viewer.clientWidth !== viewWidth ||
+      el.viewer.clientHeight !== viewHeight
+    ) {
+      return;
+    }
+    blankCanvas(canvas);
+  }
 }
 
 async function setScale(s, next, focal = null) {
@@ -3797,11 +4131,18 @@ async function rotateCurrent(s) {
   const entry = s.pageEls.get(idx);
   if (entry) entry.rendered = '';
   const thumb = s.thumbEls.get(idx);
-  if (thumb) thumb.dataset.done = '0';
+  if (thumb) {
+    thumb.dataset.done = '0';
+    // Drop the old orientation at once: the box takes the new aspect ratio
+    // below, and the redraw lands from renderThumbs() with the same rotation
+    // as the main view. The old bitmap must never show in the new box.
+    blankCanvas(thumb.querySelector('canvas'));
+  }
   const vp = await getViewport(s, idx);
+  const thumbBase = await getThumbBaseViewport(s, idx);
   if (s !== state) return;
   if (thumb) {
-    setThumbAspect(thumb, vp);
+    applyThumbBase(s, idx, thumb, thumbBase.base);
     // Redraw the thumbnail now so it matches the rotated page view without
     // waiting for a scroll or a later strip refresh.
     renderThumbs(s).catch(() => {});
@@ -4443,6 +4784,7 @@ function bind() {
     }
   };
   // The native transition can finish its resize after the first fit attempt.
+  window.addEventListener('resize', scheduleThumbRefit);
   window.addEventListener('resize', () => {
     if (!document.body.classList.contains('is-fullscreen')) return;
     window.clearTimeout(fullscreenFitTimer);
@@ -4513,14 +4855,36 @@ function bind() {
     }
   });
 
+  // Track the page during a scroll, not only after it stops: a long scroll
+  // kept resetting a trailing timer, so the page number and the strip stayed
+  // on the old page until the reader paused. The leading call runs at most
+  // every 140 ms, and the trailing one settles the final page and saves the
+  // reading position.
   let scrollTimer = null;
+  let scrollTrackedAt = 0;
   el.viewer.addEventListener('scroll', () => {
+    const now = Date.now();
+    if (now - scrollTrackedAt > 140) {
+      scrollTrackedAt = now;
+      updateCurrentPage(state);
+    }
     window.clearTimeout(scrollTimer);
     scrollTimer = window.setTimeout(() => {
       updateCurrentPage(state);
       queueReadingPosition(state);
     }, 90);
   });
+  // A reader who scrolls the strip keeps it under their control for a moment,
+  // so a page change does not pull the strip away from where they sent it.
+  for (const type of ['wheel', 'pointerdown', 'touchstart']) {
+    el.sidebar.addEventListener(
+      type,
+      () => {
+        stripHoldUntil = Date.now() + 1200;
+      },
+      { passive: true }
+    );
+  }
   el.viewer.addEventListener('wheel', onZoomWheel, { passive: false });
   el.viewer.addEventListener('touchstart', onTouchStart, { passive: false, capture: true });
   el.viewer.addEventListener('touchmove', onTouchMove, { passive: false });
@@ -4988,11 +5352,17 @@ async function smokeFullscreenCheck(tab) {
     backFitted,
     tabs: tabs.length,
   };
+  // The viewer can change width between entering fullscreen and coming back
+  // (a scrollbar appears when the second document opens), so the refit must
+  // match the width it has now, not the scale measured before the switch.
+  const backEntry = tab.pageEls.get(tab.pageOrder[0]);
+  const backPageWidth = backEntry && backEntry.vp ? backEntry.vp.width / backEntry.vp.scale : 0;
+  const refitScale = backPageWidth ? availablePageWidth() / backPageWidth : fittedScale;
   result.tabSwitchCheck =
     state === tab &&
     tabs.length === 2 &&
     secondFitted &&
-    Math.abs(backScale - fittedScale) < 0.01 &&
+    Math.abs(backScale - refitScale) < 0.01 &&
     backFitted;
   await withTimeout('close second tab', closeTab(second));
 
@@ -5753,6 +6123,14 @@ async function smokeAnnotationCheck(tab, savePath) {
         w: Math.abs(a.w - b.w),
         h: Math.abs(a.h - b.h),
       });
+      // The preview overlay and the reopened page can be laid out at
+      // different zooms; compare the ink in page units so a legitimate zoom
+      // difference is not read as a geometry change.
+      const pageBox = (box, pageEntry) => {
+        const scale = pageEntry && pageEntry.vp ? pageEntry.vp.scale : 1;
+        if (!box || !scale) return box;
+        return { x: box.x / scale, y: box.y / scale, w: box.w / scale, h: box.h / scale };
+      };
 
       tab.selected = null;
       paintAnnotations(tab, tab.pageOrder[0]);
@@ -5825,8 +6203,14 @@ async function smokeAnnotationCheck(tab, savePath) {
         serifFont = /serif/i.test(fontFamily) && !/sans/i.test(fontFamily);
       }
 
-      const inkDelta = inkOverlay && inkSaved ? boxDelta(inkOverlay, inkSaved) : null;
-      const textDelta = textOverlay && textSaved ? boxDelta(textOverlay, textSaved) : null;
+      const inkDelta =
+        inkOverlay && inkSaved
+          ? boxDelta(pageBox(inkOverlay, entry), pageBox(inkSaved, reopenedEntry))
+          : null;
+      const textDelta =
+        textOverlay && textSaved
+          ? boxDelta(pageBox(textOverlay, entry), pageBox(textSaved, reopenedEntry))
+          : null;
       const colorCheck = Boolean(
         inkSaved && inkSaved.exact > 100 && textSaved && textSaved.exact > 50
       );
@@ -6367,8 +6751,436 @@ async function smokeSignatureDraftCheck(tab, savePath) {
   }
 }
 
+/* Thumbnail fit regression: every page of a wide size/shape/rotation grid
+   must show its whole MediaBox upright in the left strip, inside its box,
+   at the rotation of the main view. Covers tiny/huge/tall/wide pages,
+   /Rotate 90/180/270 and inherited /Rotate, a shifted MediaBox, an
+   inherited MediaBox, /UserUnit 2, CropBox pages, in-app rotation, main
+   view zoom, window resize, display scale plans (1x, 1.25x, 1.5x, 2x) and
+   a strip rebuild. Fails loudly with per-page failure details. */
+async function smokeThumbnailRotationCheck(gridBytes) {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const result = { ok: false, pages: [], failures: [] };
+  if (!gridBytes) return { ...result, error: 'missing thumbnail grid fixture' };
+  // Corner colours drawn by the smoke fixture (PDF top-left, top-right,
+  // bottom-left, bottom-right) and the order seen after a clockwise rotation
+  // as returned by pageRotation().
+  const ROT_CORNERS = { 0: 'RGBY', 90: 'BRYG', 180: 'YBGR', 270: 'GYRB' };
+  const CORNER_NAMES = 'RGBY';
+  const CORNER_RGB = [
+    [230, 26, 26],
+    [26, 179, 51],
+    [26, 77, 230],
+    [242, 204, 26],
+  ];
+  const cornerLabel = (canvas) => {
+    if (!canvas || canvas.width < 1 || canvas.height < 1) return '----';
+    let ctx;
+    try {
+      ctx = canvas.getContext('2d');
+    } catch {
+      return '----';
+    }
+    const probe = (fx, fy) => {
+      const size = Math.max(1, Math.min(7, Math.floor(Math.min(canvas.width, canvas.height) * 0.05)));
+      // Anchor at the fraction instead of centering the sample so a thumbnail
+      // whose short side is only a few pixels (a 20:1 banner at 1x is 7 px
+      // tall) samples inside its corner block, not on the block edge.
+      const x = Math.min(canvas.width - size, Math.max(0, Math.floor(fx * canvas.width)));
+      const y = Math.min(canvas.height - size, Math.max(0, Math.floor(fy * canvas.height)));
+      let data;
+      try {
+        data = ctx.getImageData(x, y, size, size).data;
+      } catch {
+        return '?';
+      }
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let n = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        r += data[i];
+        g += data[i + 1];
+        b += data[i + 2];
+        n += 1;
+      }
+      r /= n;
+      g /= n;
+      b /= n;
+      let best = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < CORNER_RGB.length; i += 1) {
+        const c = CORNER_RGB[i];
+        const dist = (c[0] - r) ** 2 + (c[1] - g) ** 2 + (c[2] - b) ** 2;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = i;
+        }
+      }
+      return bestDist > 6000 ? 'W' : CORNER_NAMES[best];
+    };
+    return probe(0.13, 0.12) + probe(0.87, 0.12) + probe(0.13, 0.88) + probe(0.87, 0.88);
+  };
+  let tab = null;
+  try {
+    const measure = async (pos, requireMain = false) => {
+      const idx = tab.pageOrder[pos];
+      const entry = tab.pageEls.get(idx);
+      const thumb = tab.thumbEls.get(idx);
+      const canvas = thumb ? thumb.querySelector('canvas') : null;
+      const thumbBox = thumb ? thumb.getBoundingClientRect() : null;
+      const canvasBox = canvas ? canvas.getBoundingClientRect() : null;
+      const sidebarBox = el.sidebar.getBoundingClientRect();
+      const page = await tab.pdf.getPage(idx + 1);
+      const rotation = pageRotation(tab, page, idx);
+      const expected = ROT_CORNERS[rotation] || '----';
+      const userUnit = Number.isFinite(page.userUnit) && page.userUnit > 0 ? page.userUnit : 1;
+      const info = tab.pageBoxes ? tab.pageBoxes[idx] : null;
+      const mediaBox = info && Array.isArray(info.mediaBox) ? info.mediaBox : null;
+      let dims;
+      if (mediaBox) {
+        dims = rotatedBoxDimensions(mediaBox, rotation, userUnit);
+      } else {
+        const native = page.getViewport({ scale: 1, rotation });
+        dims = { width: native.width, height: native.height };
+      }
+      const pageAspect = dims.width / Math.max(1e-6, dims.height);
+      const cropDiffers = Boolean(
+        info &&
+          Array.isArray(info.cropBox) &&
+          mediaBox &&
+          info.cropBox.some((v, i) => Math.abs(v - mediaBox[i]) > 0.01)
+      );
+      const bitmapW = canvas ? canvas.width : 0;
+      const bitmapH = canvas ? canvas.height : 0;
+      const bitmapAspect = bitmapH ? bitmapW / bitmapH : 0;
+      const boxAspect = thumbBox && thumbBox.height ? thumbBox.width / thumbBox.height : 0;
+      const naturalHeight = thumbBox ? thumbBox.width / pageAspect : 0;
+      const minClamped = naturalHeight < THUMB_MIN_HEIGHT - 0.01;
+      const maxClamped = naturalHeight > THUMB_MAX_HEIGHT + 0.01;
+      const expectedBoxHeight = Math.min(THUMB_MAX_HEIGHT, Math.max(THUMB_MIN_HEIGHT, naturalHeight));
+      const boxHeightOk = Boolean(thumbBox && Math.abs(thumbBox.height - expectedBoxHeight) <= 1);
+      const shortSide = Math.min(bitmapW, bitmapH);
+      const longSide = Math.max(bitmapW, bitmapH);
+      const bitmapTol =
+        shortSide > 0 ? pageAspect * (0.6 / shortSide + 0.6 / Math.max(1, longSide)) + 0.002 : 1;
+      const canvasAspectOk = Boolean(
+        canvasBox &&
+          canvasBox.height > 0 &&
+          Math.abs(canvasBox.width / canvasBox.height - pageAspect) <=
+            Math.max(0.012, pageAspect * 0.012)
+      );
+      const content = containRect(
+        bitmapW,
+        bitmapH,
+        canvasBox ? canvasBox.width : 0,
+        canvasBox ? canvasBox.height : 0
+      );
+      // The fit plan must also hold at every supported display scale.
+      const plansOk = [1, 1.25, 1.5, 2].every((dpr) => {
+        const plan = planThumbFit(dims.width, dims.height, dpr);
+        const viewportOk =
+          plan.viewportWidth > 0 &&
+          plan.viewportHeight > 0 &&
+          plan.viewportWidth <= plan.bitmapWidth + 1e-6 &&
+          plan.viewportHeight <= plan.bitmapHeight + 1e-6;
+        const limitOk =
+          plan.bitmapWidth <= Math.floor(THUMB_BOX_WIDTH * dpr) &&
+          plan.bitmapHeight <= Math.floor(THUMB_MAX_HEIGHT * dpr);
+        const boxOk =
+          plan.boxHeight >= THUMB_MIN_HEIGHT - 1e-6 && plan.boxHeight <= THUMB_MAX_HEIGHT + 1e-6;
+        const rect = containRect(plan.bitmapWidth, plan.bitmapHeight, plan.boxWidth, plan.boxHeight);
+        return Boolean(viewportOk && limitOk && boxOk && rect.fits);
+      });
+      const thumbCorners = cornerLabel(canvas);
+      const mainCanvas = entry ? entry.div.querySelector('.page-canvas') : null;
+      const mainCorners = requireMain ? cornerLabel(mainCanvas) : '----';
+      const insideBox = Boolean(
+        canvasBox &&
+          thumbBox &&
+          canvasBox.width > 0.5 &&
+          canvasBox.height > 0.5 &&
+          canvasBox.left >= thumbBox.left - 0.75 &&
+          canvasBox.right <= thumbBox.right + 0.75 &&
+          canvasBox.top >= thumbBox.top - 0.75 &&
+          canvasBox.bottom <= thumbBox.bottom + 0.75
+      );
+      const boxInStrip = Boolean(
+        thumbBox &&
+          thumbBox.width > 10 &&
+          thumbBox.left >= sidebarBox.left - 1 &&
+          thumbBox.right <= sidebarBox.right + 1 &&
+          thumbBox.height >= THUMB_MIN_HEIGHT - 0.75 &&
+          thumbBox.height <= THUMB_MAX_HEIGHT + 0.75
+      );
+      const fit = Boolean(
+        thumb &&
+          canvas &&
+          thumbBox &&
+          canvasBox &&
+          thumb.dataset.done === '1' &&
+          bitmapW >= 1 &&
+          bitmapH >= 1 &&
+          insideBox &&
+          boxInStrip &&
+          boxHeightOk &&
+          canvasAspectOk &&
+          getComputedStyle(canvas).objectFit === 'contain' &&
+          getComputedStyle(thumb).overflowY === 'hidden' &&
+          Math.abs(bitmapAspect - pageAspect) <= bitmapTol &&
+          content.fits &&
+          plansOk
+      );
+      const oriented = thumbCorners === expected;
+      const mainOriented = !requireMain || mainCorners === expected;
+      return {
+        page: pos + 1,
+        rotation,
+        expected,
+        thumbCorners,
+        mainCorners,
+        pageAspect: Number(pageAspect.toFixed(4)),
+        boxAspect: Number(boxAspect.toFixed(4)),
+        bitmapAspect: Number(bitmapAspect.toFixed(4)),
+        box: thumbBox ? [Math.round(thumbBox.width * 10) / 10, Math.round(thumbBox.height * 10) / 10] : [0, 0],
+        bitmap: [bitmapW, bitmapH],
+        minClamped,
+        maxClamped,
+        crop: cropDiffers,
+        plansOk,
+        content: {
+          x: Number(content.x.toFixed(2)),
+          y: Number(content.y.toFixed(2)),
+          width: Number(content.width.toFixed(2)),
+          height: Number(content.height.toFixed(2)),
+          fits: content.fits,
+        },
+        fit,
+        oriented,
+        mainOriented,
+        ok: fit && oriented && mainOriented,
+      };
+    };
+    const waitThumb = async (pos) => {
+      for (let i = 0; i < 400; i += 1) {
+        const thumb = tab.thumbEls.get(tab.pageOrder[pos]);
+        if (thumb && thumb.dataset.done === '1') return true;
+        await wait(25);
+      }
+      return false;
+    };
+    const waitAllThumbs = async () => {
+      for (let i = 0; i < 400; i += 1) {
+        const thumbs = [...tab.thumbEls.values()];
+        if (thumbs.length === tab.pageOrder.length && thumbs.every((t) => t.dataset.done === '1')) {
+          return true;
+        }
+        await wait(50);
+      }
+      return false;
+    };
+
+    tab = newTab();
+    await openBytes(tab, gridBytes, 'thumb-grid.pdf', null);
+    const count = tab.pageOrder.length;
+    // 10 shapes x 4 rotations + 8 special pages in the smoke fixture.
+    const expectedCount = 48;
+    result.count = count;
+    result.boxes = tab.pageBoxes ? tab.pageBoxes.length : 0;
+    const thumbsDone = await waitAllThumbs();
+
+    // Every page of the grid: thumbnail corners, ratio, box, bitmap and fit at
+    // 1x/1.25x/1.5x/2x. No main page render is needed for this pass.
+    const initial = [];
+    for (let pos = 0; pos < count; pos += 1) {
+      await waitThumb(pos);
+      initial.push(await measure(pos, false));
+    }
+    const cropPositions = [];
+    for (let pos = 0; pos < count; pos += 1) {
+      const idx = tab.pageOrder[pos];
+      const info = tab.pageBoxes ? tab.pageBoxes[idx] : null;
+      if (info && Array.isArray(info.cropBox) && Array.isArray(info.mediaBox) && info.cropBox.some((v, i) => Math.abs(v - info.mediaBox[i]) > 0.01)) {
+        cropPositions.push(pos);
+      }
+    }
+    // A CropBox page shows the CropBox in the main view (the fixture's corner
+    // blocks sit outside it) while its thumbnail still shows the whole
+    // MediaBox with all four corner colours.
+    const cropPages = [];
+    for (const pos of cropPositions) {
+      scrollToPage(tab, pos);
+      await renderPage(tab, tab.pageOrder[pos]);
+      await wait(40);
+      const m = await measure(pos, false);
+      const mainCanvas = tab.pageEls.get(tab.pageOrder[pos]).div.querySelector('.page-canvas');
+      m.mainCorners = cornerLabel(mainCanvas);
+      m.cropShownInMain = m.mainCorners !== m.expected;
+      m.ok = m.ok && m.cropShownInMain;
+      cropPages.push(m);
+    }
+    // A plain letter page: main view and thumbnail agree.
+    scrollToPage(tab, 0);
+    await renderPage(tab, tab.pageOrder[0]);
+    await wait(40);
+    const mainLetter = await measure(0, true);
+
+    // Rotate the /Rotate 90 page in the app twice. The box must switch
+    // orientation each time and the old bitmap must never stay in the new box.
+    // The old bitmap must leave the strip at once: rotateCurrent clears the
+    // canvas before its first await, so the previous orientation can never sit
+    // in the new box while the redraw is pending.
+    scrollToPage(tab, 1);
+    await renderPage(tab, tab.pageOrder[1]);
+    const firstTurn = rotateCurrent(tab);
+    const turningThumb = tab.thumbEls.get(tab.pageOrder[1]);
+    const turningCanvas = turningThumb.querySelector('canvas');
+    const clearedOnTurn =
+      turningThumb.dataset.done === '0' && turningCanvas.width === 1 && turningCanvas.height === 1;
+    await firstTurn;
+    await waitThumb(1);
+    const turned90 = await measure(1, true);
+    const secondTurn = rotateCurrent(tab);
+    const clearedOnSecondTurn =
+      turningThumb.dataset.done === '0' && turningCanvas.width === 1 && turningCanvas.height === 1;
+    await secondTurn;
+    await waitThumb(1);
+    const turned180 = await measure(1, true);
+
+    const snapshot = async () => {
+      const out = [];
+      for (let pos = 0; pos < count; pos += 1) out.push(await measure(pos, false));
+      return out;
+    };
+    const sameBitmapAndBox = (a, b) =>
+      a.bitmap[0] === b.bitmap[0] &&
+      a.bitmap[1] === b.bitmap[1] &&
+      Math.abs(a.box[0] - b.box[0]) < 0.75 &&
+      Math.abs(a.box[1] - b.box[1]) < 0.75;
+
+    // Zooming the main view in and out must not change any thumbnail bitmap
+    // or box; thumbnails never inherit the main view zoom.
+    const beforeZoom = await snapshot();
+    const originalScale = tab.scale;
+    await setScale(tab, tab.scale * 1.5);
+    await wait(300);
+    const zoomIn = await snapshot();
+    await setScale(tab, tab.scale * 0.4);
+    await wait(300);
+    const zoomOut = await snapshot();
+    await setScale(tab, originalScale);
+    await wait(300);
+    await renderPage(tab, tab.pageOrder[1]);
+    await wait(40);
+    const afterZoom = await snapshot();
+    const zoomKept = [zoomIn, zoomOut, afterZoom].every((list) =>
+      list.every((m, i) => sameBitmapAndBox(m, beforeZoom[i]))
+    );
+
+    // Window resize: the strip re-fits every box from the real page size and
+    // keeps the bitmap (display scale unchanged).
+    const outerSize = { width: window.outerWidth, height: window.outerHeight };
+    const innerBefore = { width: window.innerWidth, height: window.innerHeight };
+    let resize = { available: false, ok: false };
+    if (window.omnipdf && typeof window.omnipdf.smokeResize === 'function') {
+      await window.omnipdf.smokeResize(1040, 720);
+      await wait(600);
+      const innerSmall = { width: window.innerWidth, height: window.innerHeight };
+      const small = await snapshot();
+      await window.omnipdf.smokeResize(outerSize.width, outerSize.height);
+      await wait(600);
+      const innerRestored = { width: window.innerWidth, height: window.innerHeight };
+      const restored = await snapshot();
+      resize = {
+        available: true,
+        before: innerBefore,
+        small: innerSmall,
+        restored: innerRestored,
+        resized:
+          Math.abs(innerSmall.width - innerBefore.width) > 20 ||
+          Math.abs(innerSmall.height - innerBefore.height) > 20,
+        smallOk: small.every((m) => m.ok),
+        restoredOk: restored.every((m) => m.ok),
+        kept: small.every(
+          (m, i) =>
+            m.bitmap[0] === beforeZoom[i].bitmap[0] && m.bitmap[1] === beforeZoom[i].bitmap[1]
+        ),
+      };
+      resize.ok = Boolean(resize.resized && resize.smallOk && resize.restoredOk && resize.kept);
+    }
+
+    // Rebuilding the strip (as a tab switch does) must keep the same result,
+    // including the in-app rotation of page 2.
+    await buildPages(tab);
+    const rebuiltDone = await waitAllThumbs();
+    const rebuilt = await snapshot();
+
+    const failuresOf = (list) =>
+      list
+        .filter((m) => !m.ok)
+        .map(
+          (m) =>
+            `${m.page}/r${m.rotation}/${m.bitmap.join('x')}/${m.thumbCorners}${m.fit ? '' : '/fit'}${m.oriented ? '' : '/rot'}`
+        );
+    result.failures = [
+      ...failuresOf(initial).map((s) => `initial:${s}`),
+      ...failuresOf(cropPages).map((s) => `crop:${s}`),
+      ...(mainLetter.ok ? [] : [`letter:main=${mainLetter.mainCorners}/${mainLetter.thumbCorners}`]),
+      ...failuresOf(zoomIn).map((s) => `zoomIn:${s}`),
+      ...failuresOf(zoomOut).map((s) => `zoomOut:${s}`),
+      ...failuresOf(afterZoom).map((s) => `zoomRestore:${s}`),
+      ...failuresOf(rebuilt).map((s) => `rebuilt:${s}`),
+    ];
+    result.pages = initial;
+    result.cropPages = cropPages;
+    result.mainLetter = mainLetter;
+    result.turned90 = turned90;
+    result.turned180 = turned180;
+    result.zoomKept = zoomKept;
+    result.resize = resize;
+    result.thumbsDone = thumbsDone;
+    result.rebuiltDone = rebuiltDone;
+    result.clearedOnTurn = clearedOnTurn;
+    result.clearedOnSecondTurn = clearedOnSecondTurn;
+    result.ok = Boolean(
+      thumbsDone &&
+        count === expectedCount &&
+        result.boxes === expectedCount &&
+        initial.every((p) => p.ok) &&
+        cropPositions.length === 2 &&
+        cropPages.length === 2 &&
+        cropPages.every((p) => p.ok) &&
+        mainLetter.ok &&
+        clearedOnTurn &&
+        turned90.ok &&
+        turned90.rotation === 180 &&
+        clearedOnSecondTurn &&
+        turned180.ok &&
+        turned180.rotation === 270 &&
+        zoomKept &&
+        zoomIn.every((p) => p.ok) &&
+        zoomOut.every((p) => p.ok) &&
+        afterZoom.every((p) => p.ok) &&
+        resize.ok &&
+        rebuiltDone &&
+        rebuilt.every((p) => p.ok)
+    );
+    return result;
+  } catch (error) {
+    return { ...result, error: String((error && error.stack) || error) };
+  } finally {
+    if (tab && !tab.closed) {
+      if (tab.dirty) {
+        setDirty(tab, false);
+        resetHistory(tab);
+      }
+      await closeTab(tab);
+    }
+  }
+}
+
 /* Smoke test hook used by `npm run smoke`. */
-window.__smoke = async (base64, variantBase64, savePath, positionPath) => {
+window.__smoke = async (base64, variantBase64, savePath, positionPath, gridBase64) => {
   try {
     const decode = (value) => {
       const binary = atob(value);
@@ -6772,6 +7584,7 @@ window.__smoke = async (base64, variantBase64, savePath, positionPath) => {
     const signatureDraft = await smokeSignatureDraftCheck(first, savePath);
     const fullscreen = await smokeFullscreenCheck(first);
     const layout = await smokeLayoutCheck(bytes, variantBytes);
+    const thumbnails = await smokeThumbnailRotationCheck(gridBase64 ? decode(gridBase64) : null);
 
     return {
       build: BUILD_TAG,
@@ -6786,7 +7599,9 @@ window.__smoke = async (base64, variantBase64, savePath, positionPath) => {
         annotationEditor.ok &&
         signatureDraft.ok &&
         fullscreen.check &&
-        layout.ok,
+        layout.ok &&
+        thumbnails.ok,
+      thumbnails,
       annotationEditor,
       signatureDraft,
       fullscreen,

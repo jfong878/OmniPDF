@@ -20,6 +20,10 @@ const PRINT_DPI = 150;
 const MAX_FILE_BYTES = 200 * 1024 * 1024;
 const MAX_PRINT_PIXELS = 12_000_000;
 const EAGER_RENDER_LIMIT = 4;
+// Pages within this distance of the viewport stay rendered: the
+// IntersectionObserver pre-renders them, and it only fires again when a page
+// crosses this margin.
+const RENDER_MARGIN = 700;
 
 const IDS = [
   'btn-open', 'btn-download', 'btn-print', 'btn-prev', 'page-input', 'page-total', 'btn-next',
@@ -270,7 +274,7 @@ async function buildPages(token) {
         if (doc.pageEls.has(idx)) renderPage(idx).catch(() => {});
       }
     },
-    { root: el.viewer, rootMargin: '700px 0px' }
+    { root: el.viewer, rootMargin: `${RENDER_MARGIN}px 0px` }
   );
 
   for (let idx = 0; idx < doc.pageOrder.length; idx += 1) {
@@ -467,10 +471,17 @@ async function doRenderPage(idx) {
   entry.rendered = key;
   entry.errorKey = '';
   entry.vp = vp;
+  entry.painted = true;
   clearPageError(entry);
 
-  await buildTextLayer(entry, page, vp, activeDoc, seq);
-  if (doc === activeDoc) paintSearch(entry);
+  // The canvas is on screen; the text layer follows without holding the
+  // page's render chain, so the next zoom step never waits for it.
+  Promise.resolve()
+    .then(() => buildTextLayer(entry, page, vp, activeDoc, seq))
+    .then(() => {
+      if (doc === activeDoc) paintSearch(entry);
+    })
+    .catch(() => {});
 }
 
 function multiply(m1, m2) {
@@ -519,6 +530,10 @@ async function buildTextLayer(entry, page, vp, activeDoc, seq) {
 
   // The glyph widths are not always represented by the inherited font; scale
   // the transparent text so selection and search hit boxes match the canvas.
+  // Measure every span first and write the transforms after: reading and
+  // writing layout per span forced one layout per glyph run, which took tens
+  // of seconds on a dense page at high zoom.
+  const fixes = [];
   for (const { span, item, angle } of spans) {
     if (Math.abs(angle) > 0.01) continue;
     const measured = span.getBoundingClientRect().width;
@@ -526,9 +541,12 @@ async function buildTextLayer(entry, page, vp, activeDoc, seq) {
     if (measured > 1 && target > 1) {
       const sx = target / measured;
       if (sx > 0.15 && sx < 8 && Math.abs(sx - 1) > 0.02) {
-        span.style.transform = `scaleX(${sx})`;
+        fixes.push({ span, sx });
       }
     }
+  }
+  for (const { span, sx } of fixes) {
+    span.style.transform = `scaleX(${sx})`;
   }
 }
 
@@ -683,17 +701,22 @@ function updateCurrentPage() {
   el['page-input'].value = String(best + 1);
 }
 
-// Pages whose box is within one viewport height of the visible area. Every box
-// is read in a single pass with no style write in between, so a long document
-// costs one layout instead of one layout per page.
-function pagesNearViewport(active) {
+// Pages whose box is within `margin` of the visible area. Every box is read in
+// a single pass with no style write in between, so a long document costs one
+// layout instead of one layout per page.
+function pagesNearViewport(active, margin) {
   const near = new Set();
-  const view = el.viewer.getBoundingClientRect();
+  const viewer = el.viewer;
+  const top = viewer.scrollTop - margin;
+  const bottom = viewer.scrollTop + viewer.clientHeight + margin;
+  // offsetTop and offsetHeight are arithmetic reads once layout is clean,
+  // unlike one getBoundingClientRect() per page: at 1,024 pages that forced
+  // two synchronous layout passes on every settled zoom.
   for (const idx of active.pageOrder) {
     const entry = active.pageEls.get(idx);
     if (!entry) continue;
-    const box = entry.div.getBoundingClientRect();
-    if (box.bottom > view.top - 300 && box.top < view.bottom + 300) near.add(idx);
+    const start = entry.div.offsetTop;
+    if (start + entry.div.offsetHeight > top && start < bottom) near.add(idx);
   }
   return near;
 }
@@ -717,6 +740,60 @@ function captureAnchor(pageIndex, clientX, clientY) {
     clientX: x,
     clientY: y,
   };
+}
+
+// Release the bitmaps of the pages far from the viewport once the zoom has
+// settled. A page that is on screen is never blanked, and neither is a page the
+// observer keeps pre-rendered: blanking one of those would leave a page the
+// reader is looking at, or is about to scroll to, blank until it crosses the
+// observer's margin again, which it does not do while it stays inside it.
+function releaseFarBitmaps(activeDoc) {
+  if (!activeDoc || doc !== activeDoc) return;
+  // Refresh the pages near the viewport at the settled scale first, so bailing
+  // out of the release below can never leave one of them stretched.
+  const keep = pagesNearViewport(activeDoc, RENDER_MARGIN);
+  const view = el.viewer.getBoundingClientRect();
+  const rank = (idx) => {
+    const entry = activeDoc.pageEls.get(idx);
+    const box = entry ? entry.div.getBoundingClientRect() : null;
+    if (!box) return Infinity;
+    if (box.bottom > view.top && box.top < view.bottom) return -1;
+    return box.bottom <= view.top ? view.top - box.bottom : box.top - view.bottom;
+  };
+  // Visible pages first, then each page after its neighbour outward, so a page
+  // that still has to parse for the first time is never queued behind pages
+  // that are off screen.
+  for (const idx of [...keep].sort((a, b) => rank(a) - rank(b))) {
+    if (doc !== activeDoc) return;
+    if (activeDoc.pageEls.has(idx)) renderPage(idx).catch(() => {});
+  }
+  const scrollTop = el.viewer.scrollTop;
+  const viewWidth = el.viewer.clientWidth;
+  const viewHeight = el.viewer.clientHeight;
+  for (const idx of activeDoc.pageOrder) {
+    if (doc !== activeDoc) return;
+    if (keep.has(idx)) continue;
+    const entry = activeDoc.pageEls.get(idx);
+    if (!entry) continue;
+    const canvas = entry.div.querySelector('.page-canvas');
+    // A page that has never painted holds no bitmap to free: its canvas is
+    // the default size. Resetting one thousand of those allocated and
+    // blanked a canvas each, which blocked the first zoom after opening a
+    // long book for tens of seconds.
+    if (!canvas || canvas.width <= 1 || !entry.painted) continue;
+    // The reader moved while this pass was running. The kept set was measured
+    // at the old position, so stop instead of blanking a page under the new
+    // one; the next settle releases the rest.
+    if (
+      el.viewer.scrollTop !== scrollTop ||
+      el.viewer.clientWidth !== viewWidth ||
+      el.viewer.clientHeight !== viewHeight
+    ) {
+      return;
+    }
+    entry.painted = false;
+    blankCanvas(canvas);
+  }
 }
 
 async function setScale(next, anchor) {
@@ -752,14 +829,11 @@ async function setScale(next, anchor) {
     // scale can never overlap or be overwritten by the cancelled one.
     entry.div.style.width = `${width}px`;
     entry.div.style.height = `${height}px`;
-    const canvas = entry.div.querySelector('.page-canvas');
-    if (canvas && canvas.width <= 1) {
-      // A page that has no bitmap yet needs an opaque box, or the resized
-      // canvas would show as black until its render lands. Pages that still
-      // hold one keep it: stretching the old bitmap briefly is much better
-      // than flashing white, and it is released once the zoom settles.
-      blankCanvas(canvas);
-    }
+    // Pages that still hold a bitmap keep it: stretching the old one briefly
+    // is much better than flashing white, and it is released once the zoom
+    // settles. Pages that have none are already a white 1x1 canvas from
+    // blankCanvas, so re-blanking them here only cost a canvas reset per page
+    // per zoom step.
     clearPageError(entry);
     const textLayer = entry.div.querySelector('.text-layer');
     if (textLayer && textLayer.firstChild) textLayer.innerHTML = '';
@@ -788,20 +862,7 @@ async function setScale(next, anchor) {
   scaleRenderTimer = setTimeout(() => {
     scaleRenderTimer = null;
     if (doc !== activeDoc) return;
-    // Re-measure once the new layout exists, then release the bitmaps of the
-    // pages the reader zoomed away from. Doing that per wheel tick was as
-    // expensive as the resize itself.
-    const settled = pagesNearViewport(activeDoc);
-    for (const idx of activeDoc.pageOrder) {
-      const entry = activeDoc.pageEls.get(idx);
-      if (!entry) continue;
-      if (settled.has(idx)) {
-        renderPage(idx).catch(() => {});
-        continue;
-      }
-      const canvas = entry.div.querySelector('.page-canvas');
-      if (canvas && canvas.width > 1) blankCanvas(canvas);
-    }
+    releaseFarBitmaps(activeDoc);
     updateCurrentPage();
   }, 160);
   updateCurrentPage();

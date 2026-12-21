@@ -503,6 +503,15 @@ main {
 
 .thumb {
   position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  /* The real page ratio and the min/max height limits are written by
+     setThumbAspect() from the page's rotated MediaBox. This default only
+     keeps the box visible before its bitmap exists. */
+  aspect-ratio: 612 / 792;
   border: 2px solid transparent;
   border-radius: 4px;
   cursor: pointer;
@@ -516,9 +525,17 @@ main {
 }
 
 .thumb canvas {
-  width: 100%;
-  height: auto;
   display: block;
+  /* The canvas element carries the page's aspect ratio and shrinks to fit
+     inside the thumbnail box; object-fit: contain then shows the whole page
+     bitmap even if its pixel ratio is rounded. */
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  aspect-ratio: 612 / 792;
+  object-fit: contain;
+  object-position: center;
 }
 
 .thumb-label {
