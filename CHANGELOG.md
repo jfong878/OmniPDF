@@ -3,7 +3,7 @@
 All notable changes to OmniPDF are recorded here. Releases follow Semantic
 Versioning.
 
-## [1.2.6] - 2026-12-01
+## [1.2.7] - 2026-12-21
 
 ### Fixed
 
@@ -52,6 +52,16 @@ Versioning.
   can take a second per thumbnail, and a scroll that kept moving restarted
   that refill before it reached the strip. Scrolling the strip itself keeps it
   under the reader's control for a moment, instead of pulling it back.
+
+### Updating
+
+- Installed copies of OmniPDF (1.2.6 or earlier) check for updates shortly
+  after launch and every six hours, download 1.2.7 in the background, and
+  install it when you quit. Choose **Restart now** in the update banner to
+  install at once, or choose **Help > Check for Updates…** to check by hand.
+- You can also download `OmniPDF-Setup-1.2.7.exe` from the GitHub release
+  page and run it. This release is unsigned, so Windows SmartScreen may ask
+  you to confirm before it installs.
 
 ## [1.2.5] - 2026-11-30
 

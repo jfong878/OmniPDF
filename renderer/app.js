@@ -5352,12 +5352,20 @@ async function smokeFullscreenCheck(tab) {
     backFitted,
     tabs: tabs.length,
   };
-  // The viewer can change width between entering fullscreen and coming back
-  // (a scrollbar appears when the second document opens), so the refit must
-  // match the width it has now, not the scale measured before the switch.
-  const backEntry = tab.pageEls.get(tab.pageOrder[0]);
-  const backPageWidth = backEntry && backEntry.vp ? backEntry.vp.width / backEntry.vp.scale : 0;
-  const refitScale = backPageWidth ? availablePageWidth() / backPageWidth : fittedScale;
+  // The viewer size can change during the switch (a scrollbar appears when
+  // the second document opens, and a fullscreen resize can settle late), so
+  // the refit must match the fit for the viewer's current size, computed the
+  // same way fitPage does, not a scale measured earlier.
+  const backBase = await getViewport(tab, tab.pageOrder[tab.current], 1);
+  const backAvailableH = Math.max(0, el.viewer.clientHeight - 40);
+  const refitScale = clamp(
+    Math.min(
+      availablePageWidth() / Math.max(backBase.width, 1),
+      backAvailableH / Math.max(backBase.height, 1)
+    ),
+    MIN_SCALE,
+    MAX_SCALE
+  );
   result.tabSwitchCheck =
     state === tab &&
     tabs.length === 2 &&
@@ -5745,7 +5753,10 @@ async function smokeAnnotationCheck(tab, savePath) {
     const popoverToggleCheck =
       drawOptions.hidden && inkButton.getAttribute('aria-expanded') === 'false';
     const localBottom = viewerRect.bottom - pageRect.top;
-    const inkY = Math.max(170, Math.min(330, localBottom - 240));
+    // Keep the stroke at a fixed page position below the fixture's form field
+    // (CSS y 315..348 at 1.5x). On a short window it used to slide up under
+    // the field, whose white widget box hides the baked ink when reopened.
+    const inkY = 330;
     const inkStartX = 120;
     const inkEndX = 580;
     gesture(
@@ -7083,7 +7094,23 @@ async function smokeThumbnailRotationCheck(gridBytes) {
     const innerBefore = { width: window.innerWidth, height: window.innerHeight };
     let resize = { available: false, ok: false };
     if (window.omnipdf && typeof window.omnipdf.smokeResize === 'function') {
-      await window.omnipdf.smokeResize(1040, 720);
+      // Pick a real size change that stays within the screen and the window's
+      // 960x620 minimum, so a small desktop (such as a 1024x768 CI runner)
+      // can still resize the window instead of getting the same size back.
+      const screenW = (window.screen && window.screen.availWidth) || outerSize.width;
+      const screenH = (window.screen && window.screen.availHeight) || outerSize.height;
+      const fitWindow = (w, h) => ({
+        width: Math.max(960, Math.min(Math.max(screenW, 960), Math.round(w))),
+        height: Math.max(620, Math.min(Math.max(screenH, 620), Math.round(h))),
+      });
+      let target = fitWindow(outerSize.width - 120, outerSize.height - 100);
+      if (
+        Math.abs(target.width - outerSize.width) <= 20 &&
+        Math.abs(target.height - outerSize.height) <= 20
+      ) {
+        target = fitWindow(outerSize.width + 120, outerSize.height + 100);
+      }
+      await window.omnipdf.smokeResize(target.width, target.height);
       await wait(600);
       const innerSmall = { width: window.innerWidth, height: window.innerHeight };
       const small = await snapshot();
