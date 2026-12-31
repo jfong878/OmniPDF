@@ -3,6 +3,36 @@
 All notable changes to OmniPDF are recorded here. Releases follow Semantic
 Versioning.
 
+## [1.2.8] - 2026-12-31
+
+### Fixed
+
+- This fix covers any PDF: memory is freed as you scroll, and pages and
+  thumbnails redraw after a graphics crash. Each visited page kept a full-page
+  page canvas and a full-page annotation overlay (about 17 MB each for a
+  5104x6592 scanned page), so graphics memory rose with every page visited
+  until the graphics process crashed on a 120-page scanned book. Far pages now
+  release both canvases and their decoded page image as you scroll, and render
+  again when they come back. Annotation overlays are full size only for pages
+  near the viewport.
+- After a graphics crash, pages and thumbnails redraw instead of staying blank
+  or turning black. The main process sends a GPU-lost event, and the window
+  clears stale render flags, replaces the affected page, thumbnail and
+  annotation canvases with new ones, and redraws the pages near the viewport
+  and the thumbnail strip. `npm run smoke` now checks this recovery path.
+- Decoded page image data is released after page renders, thumbnails, print
+  and OCR, and when you scroll away, switch tabs or switch pages in a tab.
+
+### Updating
+
+- Installed copies of OmniPDF (1.2.7 or earlier) check for updates shortly
+  after launch and every six hours, download 1.2.8 in the background, and
+  install it when you quit. Choose **Restart now** in the update banner to
+  install at once, or choose **Help > Check for Updates…** to check by hand.
+- You can also download `OmniPDF-Setup-1.2.8.exe` from the GitHub release
+  page and run it. This release is unsigned, so Windows SmartScreen may ask
+  you to confirm before it installs.
+
 ## [1.2.7] - 2026-12-21
 
 ### Fixed
