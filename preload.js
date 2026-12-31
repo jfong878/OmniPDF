@@ -31,6 +31,11 @@ contextBridge.exposeInMainWorld('omnipdf', {
     ipcRenderer.on('window:fullscreen', listener);
     return () => ipcRenderer.removeListener('window:fullscreen', listener);
   },
+  onGpuLost: (handler) => {
+    const listener = () => handler();
+    ipcRenderer.on('gpu:lost', listener);
+    return () => ipcRenderer.removeListener('gpu:lost', listener);
+  },
   updateState: () => ipcRenderer.invoke('update:state'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),

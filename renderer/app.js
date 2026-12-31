@@ -431,6 +431,7 @@ function activateTab(tab) {
       prev.io = null;
     }
     if (prev.signPlacement) clearSignPlacement(prev);
+    for (const entry of prev.pageEls.values()) releasePageData(entry.page);
     prev.pageEls.clear();
     prev.thumbEls.clear();
     prev.drag = null;
@@ -922,6 +923,12 @@ async function buildPages(s) {
       '<div class="search-layer"></div><canvas class="anno-layer"></canvas><div class="form-layer"></div>' +
       '<div class="sign-layer"></div><div class="page-error" role="status" hidden></div>';
 
+    // The annotation overlay is only grown to full page resolution for pages
+    // near the viewport; far pages keep a 1x1 overlay to save GPU memory.
+    const annoPlaceholder = div.querySelector('.anno-layer');
+    annoPlaceholder.width = 1;
+    annoPlaceholder.height = 1;
+
     const overlay = div.querySelector('.anno-layer');
     overlay.addEventListener('pointerdown', (ev) => onOverlayDown(s, ev, idx));
     div.addEventListener('pointerdown', (ev) => onPagePointerDown(s, ev, idx), true);
@@ -1104,6 +1111,7 @@ async function renderThumbs(s) {
       } finally {
         offscreen.width = 1;
         offscreen.height = 1;
+        releasePageData(page);
       }
       if (s === state && pos === s.current) {
         revealThumb(s);
@@ -1120,6 +1128,20 @@ async function renderThumbs(s) {
 }
 
 /* ----------------------------------------------------------------- render */
+
+// PDF.js keeps every decoded page image in the page object it returns, and it
+// keeps that object for the whole life of the document. A 5104x6592 scanned
+// page decodes to about 134 MB, so those caches fill renderer and GPU memory
+// while a long scan is read. cleanup() clears the decoded data; the page and
+// the document stay usable and reload it on the next render.
+function releasePageData(page) {
+  if (!page) return;
+  try {
+    if (typeof page.cleanup === 'function') page.cleanup();
+  } catch {
+    /* Releasing cached page data is best effort. */
+  }
+}
 
 // Renders are serialised per page. pdf.js cancels an in-flight render when a
 // second one starts on the same canvas, which previously let a caller await a
@@ -1258,79 +1280,96 @@ async function doRenderPage(s, idx) {
     }
     return;
   }
-  const rotation = pageRotation(s, page, idx);
-  const native = page.getViewport({ scale: 1, rotation });
-  const widthScale = s.pageWidth ? s.pageWidth / Math.max(1, native.width) : 1;
-  const effectiveScale = s.scale * widthScale;
-  const vp = page.getViewport({ scale: effectiveScale, rotation });
-  const key = `${s.scale}|${rotation}`;
+  entry.page = page;
 
-  // A blank `rendered` marks the page stale; the key check skips redundant work.
-  if (entry.rendered === key) {
-    await layoutPage(s, idx);
-    return;
-  }
+  let handedOff = false;
+  try {
+    // The tab, page or document can change while this page renders.
+    if (s !== state || s.pageEls.get(idx) !== entry) return;
 
-  entry.renderSeq += 1;
-  const seq = entry.renderSeq;
+    const rotation = pageRotation(s, page, idx);
+    const native = page.getViewport({ scale: 1, rotation });
+    const widthScale = s.pageWidth ? s.pageWidth / Math.max(1, native.width) : 1;
+    const effectiveScale = s.scale * widthScale;
+    const vp = page.getViewport({ scale: effectiveScale, rotation });
+    const key = `${s.scale}|${rotation}`;
 
-  const canvas = entry.div.querySelector('.page-canvas');
-  const scaled = page.getViewport({ scale: effectiveScale * DPR, rotation });
-  const pixelBudget = Math.min(1, Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, scaled.width * scaled.height)));
-  const sideBudget = Math.min(1, MAX_CANVAS_SIDE / Math.max(1, scaled.width, scaled.height));
-  const budget = Math.min(pixelBudget, sideBudget);
-
-  // A large or very complex page can fail at full resolution. Try progressively
-  // smaller backing stores while keeping the same CSS page size, so the page
-  // remains visible (slightly softer) instead of becoming permanently blank.
-  const current = () => s === state && seq === entry.renderSeq;
-  let failure = null;
-  for (const factor of [1, 0.7, 0.5]) {
-    if (!current()) return;
-    const renderViewport = page.getViewport({
-      scale: effectiveScale * DPR * budget * factor,
-      rotation,
-    });
-    try {
-      // A cancelled render must stop the retry ladder; trying the same stale
-      // scale again at a lower resolution would race the newest render.
-      const painted = await paintPage(page, canvas, renderViewport, entry, current);
-      if (!painted) return;
-      failure = null;
-      break;
-    } catch (error) {
-      if (!current()) return;
-      failure = error;
+    // A blank `rendered` marks the page stale; the key check skips redundant work.
+    if (entry.rendered === key) {
+      await layoutPage(s, idx);
+      return;
     }
-  }
 
-  if (failure) {
+    entry.renderSeq += 1;
+    const seq = entry.renderSeq;
+
+    const canvas = entry.div.querySelector('.page-canvas');
+    const scaled = page.getViewport({ scale: effectiveScale * DPR, rotation });
+    const pixelBudget = Math.min(1, Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, scaled.width * scaled.height)));
+    const sideBudget = Math.min(1, MAX_CANVAS_SIDE / Math.max(1, scaled.width, scaled.height));
+    const budget = Math.min(pixelBudget, sideBudget);
+
+    // A large or very complex page can fail at full resolution. Try progressively
+    // smaller backing stores while keeping the same CSS page size, so the page
+    // remains visible (slightly softer) instead of becoming permanently blank.
+    const current = () => s === state && s.pageEls.get(idx) === entry && seq === entry.renderSeq;
+    let failure = null;
+    for (const factor of [1, 0.7, 0.5]) {
+      if (!current()) return;
+      const renderViewport = page.getViewport({
+        scale: effectiveScale * DPR * budget * factor,
+        rotation,
+      });
+      try {
+        // A cancelled render must stop the retry ladder; trying the same stale
+        // scale again at a lower resolution would race the newest render.
+        const painted = await paintPage(page, canvas, renderViewport, entry, current);
+        if (!painted) return;
+        failure = null;
+        break;
+      } catch (error) {
+        if (!current()) return;
+        failure = error;
+      }
+    }
+
+    if (failure) {
+      entry.rendered = key;
+      entry.vp = vp;
+      showPageError(entry, idx + 1, failure);
+      setMsgFor(s, `Page ${idx + 1} could not be rendered`);
+      return;
+    }
+
+    // The page now holds a real bitmap, so the thumbnail preview below must
+    // never replace it.
+    entry.hasBitmap = true;
+
+    const baseW = entry.baseW || s.pageWidth || vp.width / s.scale;
+    const baseH = entry.baseH || vp.height / s.scale;
+    entry.baseW = baseW;
+    entry.baseH = baseH;
+    entry.div.style.width = `${Math.max(1, Math.floor(baseW * s.scale))}px`;
+    entry.div.style.height = `${Math.max(1, Math.floor(baseH * s.scale))}px`;
     entry.rendered = key;
     entry.vp = vp;
-    showPageError(entry, idx + 1, failure);
-    setMsgFor(s, `Page ${idx + 1} could not be rendered`);
-    return;
+    clearPageError(entry);
+
+    // The page proxy stays in use until the text and widgets are built; its
+    // decoded image is released right after that.
+    handedOff = true;
+    Promise.resolve()
+      .then(() => buildTextLayer(s, idx, page, vp, seq))
+      .then(() => buildWidgets(s, idx, page, vp))
+      .then(() => layoutPage(s, idx))
+      .catch(() => {})
+      .then(() => {
+        if (entry.page === page) entry.page = null;
+        releasePageData(page);
+      });
+  } finally {
+    if (!handedOff) releasePageData(page);
   }
-
-  // The page now holds a real bitmap, so the thumbnail preview below must
-  // never replace it.
-  entry.hasBitmap = true;
-
-  const baseW = entry.baseW || s.pageWidth || vp.width / s.scale;
-  const baseH = entry.baseH || vp.height / s.scale;
-  entry.baseW = baseW;
-  entry.baseH = baseH;
-  entry.div.style.width = `${Math.max(1, Math.floor(baseW * s.scale))}px`;
-  entry.div.style.height = `${Math.max(1, Math.floor(baseH * s.scale))}px`;
-  entry.rendered = key;
-  entry.vp = vp;
-  clearPageError(entry);
-
-  Promise.resolve()
-    .then(() => buildTextLayer(s, idx, page, vp, seq))
-    .then(() => buildWidgets(s, idx, page, vp))
-    .then(() => layoutPage(s, idx))
-    .catch(() => {});
 }
 
 async function buildTextLayer(s, idx, page, vp, seq) {
@@ -1538,6 +1577,18 @@ function viewportRect(vp, rect) {
   };
 }
 
+// A page close enough to the viewport that its annotation overlay should hold
+// a full-size bitmap. Far pages keep a 1x1 overlay: sizing one full-page canvas
+// per visited page (or per page on a rotate/undo pass over the document) held
+// about 17 MB of GPU memory per page and could crash the GPU process.
+function pageNearViewport(s, entry, margin = RENDER_MARGIN) {
+  if (!entry || s !== state) return true;
+  const top = el.viewer.scrollTop - margin;
+  const bottom = el.viewer.scrollTop + el.viewer.clientHeight + margin;
+  const start = entry.div.offsetTop;
+  return start + entry.div.offsetHeight > top && start < bottom;
+}
+
 async function layoutPage(s, idx) {
   const entry = s.pageEls.get(idx);
   if (!entry) return;
@@ -1550,8 +1601,11 @@ async function layoutPage(s, idx) {
   const overlay = entry.div.querySelector('.anno-layer');
   const overlayScale = Math.min(DPR, Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, width * height)));
   entry.overlayScale = overlayScale;
-  overlay.width = Math.max(1, Math.floor(width * overlayScale));
-  overlay.height = Math.max(1, Math.floor(height * overlayScale));
+  const nearViewport = pageNearViewport(s, entry);
+  const overlayWidth = nearViewport ? Math.max(1, Math.floor(width * overlayScale)) : 1;
+  const overlayHeight = nearViewport ? Math.max(1, Math.floor(height * overlayScale)) : 1;
+  if (overlay.width !== overlayWidth) overlay.width = overlayWidth;
+  if (overlay.height !== overlayHeight) overlay.height = overlayHeight;
   overlay.style.width = `${width}px`;
   overlay.style.height = `${height}px`;
   overlay.classList.toggle('is-active', tool !== 'select' || s.signMode);
@@ -3035,6 +3089,7 @@ async function rasterize(s, idx, scale, lang) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   await page.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
+  releasePageData(page);
 
   const base = page.getViewport({ scale: 1, rotation });
   return {
@@ -3416,9 +3471,8 @@ async function applyScale(s, focal = null) {
     entry.div.style.height = `${height}px`;
     // Pages that still hold a bitmap keep it: stretching the old one briefly
     // is much better than flashing white, and it is released once the zoom
-    // settles. Pages that have none are already a white 1x1 canvas from
-    // blankCanvas, so re-blanking them here only cost a canvas reset per page
-    // per zoom step.
+    // settles. Pages that have none are already blank, so re-blanking them
+    // here only cost a canvas reset per page per zoom step.
     clearPageError(entry);
     const textLayer = entry.div.querySelector('.text-layer');
     if (textLayer && textLayer.firstChild) textLayer.innerHTML = '';
@@ -3448,30 +3502,34 @@ async function applyScale(s, focal = null) {
   updateCurrentPage(s);
 }
 
-// Release the bitmaps of the pages far from the viewport once the zoom has
-// settled. A page that is on screen is never blanked, and neither is a page the
-// observer keeps pre-rendered: blanking one of those would leave a page the
-// reader is looking at, or is about to scroll to, blank until it crosses the
-// observer's margin again, which it does not do while it stays inside it.
-function releaseFarBitmaps(s) {
+// Release the bitmaps of the pages far from the viewport. A page that is on
+// screen is never blanked, and neither is a page the observer keeps
+// pre-rendered: blanking one of those would leave a page the reader is looking
+// at, or is about to scroll to, blank until it crosses the observer's margin
+// again, which it does not do while it stays inside it. `refresh` re-renders
+// the kept pages at the current scale (zoom needs that); a scroll does not,
+// because those pages already hold their bitmap at the current scale.
+function releaseFarBitmaps(s, { refresh = true } = {}) {
   if (s !== state || !hasDoc(s)) return;
+  const keep = pagesNearViewport(s, RENDER_MARGIN);
   // Refresh the pages near the viewport at the settled scale first, so bailing
   // out of the release below can never leave one of them stretched.
-  const keep = pagesNearViewport(s, RENDER_MARGIN);
-  const view = el.viewer.getBoundingClientRect();
-  const rank = (idx) => {
-    const entry = s.pageEls.get(idx);
-    const box = entry ? entry.div.getBoundingClientRect() : null;
-    if (!box) return Infinity;
-    if (box.bottom > view.top && box.top < view.bottom) return -1;
-    return box.bottom <= view.top ? view.top - box.bottom : box.top - view.bottom;
-  };
-  // Visible pages first, then each page after its neighbour outward, so a page
-  // that still has to parse for the first time is never queued behind pages
-  // that are off screen.
-  for (const idx of [...keep].sort((a, b) => rank(a) - rank(b))) {
-    if (s !== state) return;
-    if (s.pageEls.has(idx)) renderPage(s, idx).catch(() => {});
+  if (refresh) {
+    const view = el.viewer.getBoundingClientRect();
+    const rank = (idx) => {
+      const entry = s.pageEls.get(idx);
+      const box = entry ? entry.div.getBoundingClientRect() : null;
+      if (!box) return Infinity;
+      if (box.bottom > view.top && box.top < view.bottom) return -1;
+      return box.bottom <= view.top ? view.top - box.bottom : box.top - view.bottom;
+    };
+    // Visible pages first, then each page after its neighbour outward, so a page
+    // that still has to parse for the first time is never queued behind pages
+    // that are off screen.
+    for (const idx of [...keep].sort((a, b) => rank(a) - rank(b))) {
+      if (s !== state) return;
+      if (s.pageEls.has(idx)) renderPage(s, idx).catch(() => {});
+    }
   }
   const scrollTop = el.viewer.scrollTop;
   const viewWidth = el.viewer.clientWidth;
@@ -3481,25 +3539,121 @@ function releaseFarBitmaps(s) {
     if (keep.has(idx)) continue;
     const entry = s.pageEls.get(idx);
     if (!entry) continue;
-    const canvas = entry.div.querySelector('.page-canvas');
-    // A page that has never painted holds no bitmap to free: its canvas is
-    // the 300x150 default (or a thumbnail preview). Resetting one thousand of
-    // those allocated and blanked a canvas each, which blocked the first zoom
-    // after opening a long book for tens of seconds.
-    if (!canvas || canvas.width <= 1 || !entry.hasBitmap) continue;
-    entry.hasBitmap = false;
-    // The reader moved while this pass was running. The kept set was measured
-    // at the old position, so stop instead of blanking a page under the new
-    // one; the next settle releases the rest.
-    if (
-      el.viewer.scrollTop !== scrollTop ||
-      el.viewer.clientWidth !== viewWidth ||
-      el.viewer.clientHeight !== viewHeight
-    ) {
-      return;
+    if (entry.hasBitmap) {
+      const canvas = entry.div.querySelector('.page-canvas');
+      // A page that has never painted holds no bitmap to free: its canvas is
+      // the 300x150 default (or a thumbnail preview). Resetting one thousand of
+      // those allocated and blanked a canvas each, which blocked the first zoom
+      // after opening a long book for tens of seconds.
+      if (canvas && canvas.width > 1) {
+        // The reader moved while this pass was running. The kept set was measured
+        // at the old position, so stop instead of blanking a page under the new
+        // one; the next settle releases the rest.
+        if (
+          el.viewer.scrollTop !== scrollTop ||
+          el.viewer.clientWidth !== viewWidth ||
+          el.viewer.clientHeight !== viewHeight
+        ) {
+          return;
+        }
+        entry.hasBitmap = false;
+        // The page must render from scratch when it comes back, not be treated
+        // as already drawn at this scale.
+        entry.rendered = '';
+        blankCanvas(canvas);
+      }
     }
-    blankCanvas(canvas);
+    // Shrink the annotation overlay too; its full-page bitmap is another ~17 MB
+    // per page and is repainted by layoutPage() when the page comes back.
+    const overlay = entry.div.querySelector('.anno-layer');
+    if (overlay && (overlay.width > 1 || overlay.height > 1)) {
+      if (
+        el.viewer.scrollTop !== scrollTop ||
+        el.viewer.clientWidth !== viewWidth ||
+        el.viewer.clientHeight !== viewHeight
+      ) {
+        return;
+      }
+      overlay.width = 1;
+      overlay.height = 1;
+    }
+    // Drop the decoded page image too, not only the drawn canvas.
+    if (entry.page) {
+      const page = entry.page;
+      entry.page = null;
+      releasePageData(page);
+    }
   }
+}
+
+// A dead GPU process takes the pixels of every canvas with it. Chromium starts
+// a new GPU process, but each canvas keeps its size and the app's flags still
+// say "rendered", so pages and thumbnails stay blank or black. Drop those
+// flags and draw what is on screen again.
+function recoverFromGpuLoss() {
+  const s = state;
+  if (!s || s.closed || !hasDoc(s)) return;
+  // Abort any strip run that is still drawing from the lost canvases.
+  s.thumbRun = (s.thumbRun || 0) + 1;
+  for (const idx of s.pageOrder) {
+    const entry = s.pageEls.get(idx);
+    if (entry) {
+      entry.renderSeq += 1;
+      entry.rendered = '';
+      entry.hasBitmap = false;
+      entry.vp = null;
+      if (entry.renderTask) {
+        try {
+          entry.renderTask.cancel();
+        } catch {
+          /* render already settled */
+        }
+        entry.renderTask = null;
+      }
+      // A new canvas element gets a fresh drawing context on the restarted
+      // GPU process. Reusing the old element after a crash could leave its
+      // context broken, which paints black pages.
+      const canvas = entry.div.querySelector('.page-canvas');
+      if (canvas) {
+        const fresh = document.createElement('canvas');
+        fresh.className = 'page-canvas';
+        fresh.width = 1;
+        fresh.height = 1;
+        canvas.replaceWith(fresh);
+      }
+      // The annotation overlay has the same problem, and it also needs a fresh
+      // element so layoutPage() resizes and repaints the annotations from the
+      // saved vector data instead of drawing on a dead context.
+      const overlay = entry.div.querySelector('.anno-layer');
+      if (overlay) {
+        const freshOverlay = document.createElement('canvas');
+        freshOverlay.className = 'anno-layer';
+        freshOverlay.width = 1;
+        freshOverlay.height = 1;
+        freshOverlay.addEventListener('pointerdown', (ev) => onOverlayDown(s, ev, idx));
+        overlay.replaceWith(freshOverlay);
+      }
+    }
+    const thumb = s.thumbEls.get(idx);
+    if (thumb) {
+      // A done thumbnail is skipped by the strip render, so clear the flag and
+      // give the box a fresh canvas for the redraw.
+      delete thumb.dataset.done;
+      delete thumb.dataset.dpr;
+      const canvas = thumb.querySelector('canvas');
+      if (canvas) {
+        const fresh = document.createElement('canvas');
+        fresh.width = 1;
+        fresh.height = 1;
+        if (canvas.style.aspectRatio) fresh.style.aspectRatio = canvas.style.aspectRatio;
+        canvas.replaceWith(fresh);
+      }
+    }
+  }
+  // Redraw the pages around the viewport first, then the strip around the
+  // current page.
+  releaseFarBitmaps(s);
+  scheduleThumbStrip(s);
 }
 
 async function setScale(s, next, focal = null) {
@@ -4467,6 +4621,7 @@ async function preparePrintImages(s) {
       image.alt = `Page ${pageNumber}`;
       image.src = url;
       await image.decode();
+      releasePageData(page);
       const wrapper = document.createElement('div');
       wrapper.className = 'print-page';
       wrapper.appendChild(image);
@@ -4801,6 +4956,16 @@ function bind() {
       .catch(() => {});
   });
   window.omnipdf.onFullscreen(syncFullscreenButton);
+  let gpuLossTimer = 0;
+  window.omnipdf.onGpuLost(() => {
+    // Chromium can report several exits in a row while it restarts the GPU
+    // process; one redraw after the burst is enough.
+    window.clearTimeout(gpuLossTimer);
+    gpuLossTimer = window.setTimeout(() => {
+      gpuLossTimer = 0;
+      recoverFromGpuLoss();
+    }, 300);
+  });
   // A dialog closed by Escape can leave focus on one of its controls. Clear
   // that stale focus so the next Escape belongs to the page, not a hidden
   // textarea (which would block the fullscreen exit fallback).
@@ -4872,6 +5037,8 @@ function bind() {
     scrollTimer = window.setTimeout(() => {
       updateCurrentPage(state);
       queueReadingPosition(state);
+      // Free pages left far behind while scrolling, not only after a zoom.
+      if (state) releaseFarBitmaps(state, { refresh: false });
     }, 90);
   });
   // A reader who scrolls the strip keeps it under their control for a moment,
@@ -7613,6 +7780,66 @@ window.__smoke = async (base64, variantBase64, savePath, positionPath, gridBase6
     const layout = await smokeLayoutCheck(bytes, variantBytes);
     const thumbnails = await smokeThumbnailRotationCheck(gridBase64 ? decode(gridBase64) : null);
 
+    // GPU-loss recovery: after the GPU process dies every canvas is empty, but
+    // the page and thumbnail flags still say "rendered". Run the same recovery
+    // handler that the main process's GPU exit event drives, and check that
+    // the stale flags are cleared and the visible page and thumbnail draw again.
+    for (let i = 0; i < 100; i += 1) {
+      if (state === first && first.pageEls.size === first.pageOrder.length) break;
+      await wait(50);
+    }
+    scrollToPage(first, 0);
+    await wait(150);
+    await renderPage(first, idx);
+    const gpuEntry = first.pageEls.get(idx);
+    const gpuThumb = first.thumbEls.get(idx);
+    const gpuCanvas = gpuEntry ? gpuEntry.div.querySelector('.page-canvas') : null;
+    const gpuOverlay = gpuEntry ? gpuEntry.div.querySelector('.anno-layer') : null;
+    const gpuThumbCanvas = gpuThumb ? gpuThumb.querySelector('canvas') : null;
+    const gpuBeforeInk = sampleCanvasInk(gpuCanvas).ink;
+    let gpuReset = false;
+    let gpuRedrawn = false;
+    let gpuOverlayRestored = false;
+    if (gpuEntry && gpuThumb && gpuCanvas) {
+      recoverFromGpuLoss();
+      const livePageCanvas = gpuEntry.div.querySelector('.page-canvas');
+      const liveOverlay = gpuEntry.div.querySelector('.anno-layer');
+      const liveThumbCanvas = gpuThumb.querySelector('canvas');
+      gpuReset =
+        gpuEntry.rendered === '' &&
+        gpuEntry.hasBitmap === false &&
+        gpuThumb.dataset.done !== '1' &&
+        livePageCanvas !== gpuCanvas &&
+        liveOverlay !== gpuOverlay &&
+        liveThumbCanvas !== gpuThumbCanvas;
+      for (let i = 0; i < 100; i += 1) {
+        await wait(100);
+        // The redraw resizes the fresh page and overlay canvases, so read the
+        // current elements rather than the placeholders captured after recovery.
+        const currentPageCanvas = gpuEntry.div.querySelector('.page-canvas');
+        const currentOverlay = gpuEntry.div.querySelector('.anno-layer');
+        if (
+          gpuEntry.rendered &&
+          gpuEntry.hasBitmap &&
+          gpuThumb.dataset.done === '1' &&
+          currentOverlay &&
+          currentOverlay.width > 1 &&
+          sampleCanvasInk(currentPageCanvas).ink > 20
+        ) {
+          gpuRedrawn = true;
+          gpuOverlayRestored = true;
+          break;
+        }
+      }
+    }
+    const gpuRecovery = {
+      beforeInk: gpuBeforeInk,
+      reset: gpuReset,
+      redrawn: gpuRedrawn,
+      overlayRestored: gpuOverlayRestored,
+      ok: gpuBeforeInk > 20 && gpuReset && gpuRedrawn && gpuOverlayRestored,
+    };
+
     return {
       build: BUILD_TAG,
       ok:
@@ -7627,8 +7854,10 @@ window.__smoke = async (base64, variantBase64, savePath, positionPath, gridBase6
         signatureDraft.ok &&
         fullscreen.check &&
         layout.ok &&
-        thumbnails.ok,
+        thumbnails.ok &&
+        gpuRecovery.ok,
       thumbnails,
+      gpuRecovery,
       annotationEditor,
       signatureDraft,
       fullscreen,

@@ -771,7 +771,17 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('child-process-gone', (_event, details) => {
-    if (details && details.type === 'GPU') recordGpuExit(details);
+    if (!details || details.type !== 'GPU') return;
+    recordGpuExit(details);
+    // The replacement GPU process starts with no canvas contents. Tell the
+    // window so it redraws pages and thumbnails that look empty or black.
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.send('gpu:lost');
+      } catch {
+        /* window is shutting down */
+      }
+    }
   });
 
   app.on('second-instance', (_event, argv) => {
